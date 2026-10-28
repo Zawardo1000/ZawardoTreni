@@ -46,7 +46,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlin.math.absoluteValue
 import java.time.Duration
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -55,9 +54,16 @@ import java.time.LocalDateTime
  * Segui treno: sorveglia la partenza dalla **tua** stazione e avvisa quando lo
  * scarto cambia di oltre 3 minuti.
  *
- * Lo scopo e' prendere il treno, non accompagnarlo: il monitoraggio di una
- * corsa si chiude appena quella corsa ha smesso di riguardarti. Da li' in poi
- * non c'e' piu' niente su cui agire, e tenerlo acceso sarebbe solo consumo.
+ * Fin quando, lo sceglie chi tocca la campanella ([OpzioniSegui], dal
+ * 28/10/2026). Di serie il monitoraggio si chiude quando il treno lascia la
+ * stazione dove sali: lo scopo e' prenderlo, e da li' non c'e' piu' niente su
+ * cui agire. Chi lo vuole fino alla discesa lo chiede, e allora a bordo i
+ * ritardi aggiornano la notifica in silenzio e puo' suonare un «preparati a
+ * scendere».
+ *
+ * **Una notifica sola.** Non un avviso per ogni novita' accanto alla notifica
+ * permanente: la permanente stessa si aggiorna, mette la novita' in testa, e
+ * suona solo quando la novita' e' di quelle su cui si agisce — vedi [annuncia].
  *
  * **Un viaggio, non un treno.** Su una soluzione con cambio le corse si seguono
  * *tutte insieme*, in una notifica sola: mentre sei sul primo treno la cosa che
@@ -155,6 +161,9 @@ class TrainFollowService : Service() {
         /** Finita: e' uscita dalla notifica e non si interroga piu'. */
         var finita = false
 
+        /** Il «preparati a scendere» e' suonato, o non serve piu': vedi `controllaDiscesa`. */
+        var preparata = false
+
         val numero: String get() = tratta.numero.orEmpty()
 
         /**
@@ -224,6 +233,16 @@ class TrainFollowService : Service() {
 
     private var sorvegliate: List<Sorvegliata> = emptyList()
 
+    private var opzioni = OpzioniSegui()
+
+    /** L'ultima cosa successa, che la notifica mette in testa: vedi [annuncia]. */
+    private class Novita(val titolo: String, val dettaglio: String?, val quando: Long)
+
+    private var novita: Novita? = null
+
+    /** Fra le novita' di questo giro ce n'e' una che deve suonare. */
+    private var daSuonare = false
+
     /** Ora dell'ultimo giro riuscito: e' cio' che dice se il servizio e' vivo. */
     private var lastPollAt: LocalDateTime? = null
 
@@ -241,22 +260,35 @@ class TrainFollowService : Service() {
             stopFollowing()
             return START_NOT_STICKY
         }
+        if (intent?.action == ACTION_AGGIORNA) {
+            if (pollJob?.isActive == true) aggiorna(opzioniDaJson(intent.getStringExtra(EXTRA_OPZIONI)))
+            // REDELIVER anche qui: rifatto dopo l'avvio, al riavvio del processo
+            // ritrova le scelte nuove e non quelle di partenza.
+            return START_REDELIVER_INTENT
+        }
 
         val tratte = intent?.getStringExtra(EXTRA_TRATTE)?.let { tratteDaJson(it) }
             .orEmpty()
             .filter { it.numero != null }
         if (tratte.isEmpty()) return START_NOT_STICKY
+        val nuove = opzioniDaJson(intent?.getStringExtra(EXTRA_OPZIONI))
 
         // Riavvio sullo stesso viaggio: non azzerare lo storico degli avvisi,
         // altrimenti la soglia dei 3 minuti riparte da capo.
         val stesse = sorvegliate.map { it.tratta } == tratte
-        if (stesse && pollJob?.isActive == true) return START_REDELIVER_INTENT
+        if (stesse && pollJob?.isActive == true) {
+            aggiorna(nuove)
+            return START_REDELIVER_INTENT
+        }
 
         sorvegliate = tratte.map { Sorvegliata(it) }
+        imposta(nuove)
+        novita = null
+        daSuonare = false
         lastPollAt = null
 
         startForegroundSafely(
-            buildOngoing(titolo(), "Ricerca dello stato in corso…", null, null),
+            buildOngoing(titolo(), "Ricerca dello stato in corso…", null, null, suona = false),
         )
         _followed.value = tratte.mapNotNull { it.numero }.toSet()
         acquireWakeLock()
@@ -277,13 +309,31 @@ class TrainFollowService : Service() {
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
         notifyStoppedByBudget()
-        stopFollowing()
+        termina()
     }
 
     @Deprecated("Sostituito da onTimeout(startId, fgsType) in Android 15")
     override fun onTimeout(startId: Int) {
         notifyStoppedByBudget()
-        stopFollowing()
+        termina()
+    }
+
+    private fun imposta(nuove: OpzioniSegui) {
+        opzioni = nuove
+        _opzioni.value = nuove
+    }
+
+    /**
+     * Il pannello riaperto mentre si segue: cambiano le scelte, non la memoria
+     * degli avvisi. Un avviso di discesa diverso deve poter suonare anche se il
+     * precedente aveva gia' suonato, e il giro riparte subito: la fermata nuova
+     * puo' essere fra due minuti, e il ciclo poteva dormire per cinque.
+     */
+    private fun aggiorna(nuove: OpzioniSegui) {
+        if (nuove.avvisoDiscesa != opzioni.avvisoDiscesa) sorvegliate.forEach { it.preparata = false }
+        imposta(nuove)
+        sorvegliate.forEach { it.prossimoGiro = 0L }
+        startPolling()
     }
 
     // ------------------------------------------------------------- polling
@@ -385,8 +435,11 @@ class TrainFollowService : Service() {
                      * resterebbe eternamente scaduta e il ciclo la richiederebbe
                      * ogni secondo — con la radio accesa a ogni giro.
                      */
-                    corsa.prossimoGiro = System.currentTimeMillis() + pollIntervalMs(corsa)
+                    corsa.prossimoGiro = prossimoGiro(corsa)
                     if (status == null) {
+                        // L'avviso di discesa si regge anche sull'ultima lettura
+                        // buona: vedi `controllaDiscesa`.
+                        controllaDiscesa(corsa)
                         if (corsa.status == null && ++corsa.vuoti >= LETTURE_A_VUOTO) {
                             corsa.finita = true
                             /*
@@ -404,9 +457,10 @@ class TrainFollowService : Service() {
                     lastPollAt = adessoInItalia()
                     corsa.status = status
                     corsa.boarding = status.fermata(corsa.tratta.salitaRfi, corsa.tratta.partenzaNota)
-                    corsa.alighting = status.fermata(corsa.tratta.discesaRfi, corsa.tratta.arrivoNoto)
+                    corsa.alighting = discesaDi(corsa, status)
 
                     maybeAlert(corsa)
+                    controllaDiscesa(corsa)
 
                     if (haFinito(corsa)) {
                         corsa.finita = true
@@ -414,12 +468,12 @@ class TrainFollowService : Service() {
                     }
                     // Ricalcolata con la lettura fresca: adesso si sa se sei
                     // gia' salito, e quindi quale evento si sta aspettando.
-                    corsa.prossimoGiro = System.currentTimeMillis() + pollIntervalMs(corsa)
+                    corsa.prossimoGiro = prossimoGiro(corsa)
                 }
 
                 val vive = sorvegliate.filter { !it.finita }
                 if (vive.isEmpty()) {
-                    stopFollowing()
+                    termina()
                     return@launch
                 }
 
@@ -439,20 +493,25 @@ class TrainFollowService : Service() {
     /**
      * Quando una corsa esce di scena.
      *
-     * Con una discesa dichiarata — cioe' dentro un viaggio — il treno smette di
      * Le corse di cui nessuno rileva i passaggi — EAV, ARST, Ferrotramviaria,
      * Italo dal tabellone — fanno eccezione e si chiudono sull'orologio: vedi
      * sotto.
      *
-     * Per le altre, il treno smette di
-     * riguardarti quando hai **superato la stazione dove scendi**: prima no,
-     * perche' finche' ci sei sopra il suo ritardo e' quello che decide se
-     * prendi la coincidenza. Senza discesa (si e' arrivati dalla ricerca per
-     * numero, o dal tabellone) vale la regola di sempre: si chiude quando il
-     * treno lascia la stazione da cui sali, e in mancanza anche di quella
-     * quando arriva a destinazione.
+     * Per le altre, il treno smette di riguardarti quando hai **superato la
+     * stazione dove scendi**: prima no, perche' finche' ci sei sopra il suo
+     * ritardo e' quello che decide se prendi la coincidenza. Con «smetti quando
+     * parte» ([OpzioniSegui.finoAllaPartenza]) l'ultimo treno, o l'unico, si
+     * chiude invece quando lascia la stazione da cui sali, che e' anche la
+     * sola regola possibile quando una discesa non c'e'. Senza nemmeno la
+     * salita, si chiude quando arriva a destinazione.
      */
     private fun haFinito(corsa: Sorvegliata): Boolean {
+        /*
+         * «Smetti quando parte» vale per l'ultimo treno: quelli prima arrivano
+         * al cambio comunque, perche' il loro ritardo dice se la coincidenza
+         * regge, ed e' la ragione per seguire un viaggio invece di un treno.
+         */
+        val allaPartenza = opzioni.finoAllaPartenza && corsa === sorvegliate.lastOrNull()
         /*
          * Le corse di cui nessuno rileva i passaggi — EAV, ARST, Ferrotramviaria,
          * e Italo quando il suo dettaglio tace — non dicono mai che una fermata e'
@@ -463,14 +522,18 @@ class TrainFollowService : Service() {
          * acceso il servizio per sempre.
          */
         if (corsa.senzaRilevamenti) {
-            val fine = corsa.alighting?.let { it.projectedArrival ?: it.scheduledArrival }
-                ?: corsa.tratta.arrivoNoto
+            val arrivo = if (allaPartenza) {
+                null
+            } else {
+                corsa.alighting?.let { it.projectedArrival ?: it.scheduledArrival } ?: corsa.tratta.arrivoNoto
+            }
+            val fine = arrivo
                 ?: corsa.boarding?.let { it.projectedDeparture ?: it.scheduledDeparture }
                 ?: corsa.tratta.partenzaNota
                 ?: return false
             return adessoInItalia().isAfter(fine.plusMinutes(MARGINE_SENZA_RILEVAMENTI))
         }
-        val discesa = corsa.alighting
+        val discesa = corsa.alighting.takeUnless { allaPartenza }
         if (discesa != null) {
             return discesa.status == StopStatus.DONE ||
                 discesa.status == StopStatus.CANCELLED ||
@@ -500,9 +563,133 @@ class TrainFollowService : Service() {
         }
     }
 
+    /**
+     * Il prossimo giro di questa corsa: la cadenza solita, oppure prima se
+     * prima tocca al «preparati a scendere». Svegliarsi proprio in quell'istante
+     * e rileggere, invece di aspettare il giro, e' cio' che tiene l'avviso entro
+     * il minuto anche quando la cadenza e' di cinque.
+     */
+    private fun prossimoGiro(corsa: Sorvegliata): Long {
+        val ora = System.currentTimeMillis()
+        val solito = ora + pollIntervalMs(corsa)
+        val avviso = istanteAvviso(corsa)
+            ?.let { ora + Duration.between(adessoInItalia(), it).toMillis() }
+            // Gia' passato vuol dire che si aspetta la partenza: vale la cadenza.
+            ?.takeIf { it > ora + ANTICIPO_MINIMO_MS }
+            ?: return solito
+        return minOf(avviso, solito)
+    }
+
     /** La fermata di una stazione dentro la corsa, scelta anche per orario. */
     private fun TrainStatus.fermata(codice: String?, quando: LocalDateTime?): Stop? =
         stops.getOrNull(indiceFermata(codice, quando))
+
+    /**
+     * Dove scendi da questa corsa: quella del viaggio, se c'e'.
+     *
+     * Sulla corsa presa dal tabellone una discesa non c'e', e se la si segue
+     * oltre la partenza la si ricava: la fermata scelta per l'avviso, che e'
+     * dove scendi (la tendina arriva fino al capolinea apposta), e in mancanza
+     * il capolinea. Chi smette alla partenza non ne ha bisogno.
+     */
+    private fun discesaDi(corsa: Sorvegliata, status: TrainStatus): Stop? {
+        corsa.tratta.discesaRfi?.let { return status.fermata(it, corsa.tratta.arrivoNoto) }
+        if (opzioni.finoAllaPartenza) return null
+        val avviso = opzioni.avvisoDiscesa
+        if (avviso != null && !avviso.ogniDiscesa && avviso.numero == corsa.numero) {
+            status.fermata(avviso.stazioneRfi, avviso.arrivoNoto)?.let { return it }
+        }
+        return status.stops.lastOrNull()
+    }
+
+    /** La fermata del «preparati a scendere» su questa corsa, se ne ha una. */
+    private fun fermataDiAvviso(corsa: Sorvegliata): Stop? {
+        if (opzioni.finoAllaPartenza) return null
+        val avviso = opzioni.avvisoDiscesa ?: return null
+        if (avviso.ogniDiscesa) return corsa.alighting
+        if (avviso.numero != corsa.numero) return null
+        return corsa.status?.fermata(avviso.stazioneRfi, avviso.arrivoNoto)
+    }
+
+    /**
+     * L'arrivo previsto: quello della fonte, e dove non c'e' la tabella spostata
+     * del ritardo della corsa — che e' la stessa previsione, fatta da noi.
+     */
+    private fun arrivoPrevisto(corsa: Sorvegliata, fermata: Stop): LocalDateTime? =
+        fermata.projectedArrival
+            ?: fermata.scheduledArrival?.plusMinutes((corsa.status?.delayMinutes ?: 0).toLong())
+
+    /** Quando suonera' il «preparati a scendere», con la previsione di adesso. */
+    private fun istanteAvviso(corsa: Sorvegliata): LocalDateTime? {
+        if (corsa.preparata) return null
+        val minuti = opzioni.avvisoDiscesa?.minuti ?: return null
+        val fermata = fermataDiAvviso(corsa) ?: return null
+        return arrivoPrevisto(corsa, fermata)?.minusMinutes(minuti.toLong())
+    }
+
+    /**
+     * Il treno ha lasciato la stazione dove sali: rilevato, o almeno passata
+     * l'ora prevista — le reti senza rilevamenti la partenza non la dicono mai.
+     * Senza una salita nota si e' gia' a bordo.
+     */
+    private fun partito(corsa: Sorvegliata): Boolean {
+        val salita = corsa.boarding ?: return true
+        if (salita.status == StopStatus.DONE || salita.actualDeparture != null) return true
+        val ora = salita.effectiveDeparture ?: salita.scheduledDeparture ?: return false
+        return !adessoInItalia().isBefore(ora)
+    }
+
+    /**
+     * «Preparati a scendere»: suona una volta, al primo giro in cui all'arrivo
+     * previsto alla fermata scelta mancano i minuti chiesti.
+     *
+     * Previsto e non rilevato: tabella piu' ritardo. Se poi il treno accelera o
+     * rallenta l'avviso resta quello che e' stato, e non si ripete quando i
+     * minuti tornano sotto la soglia (deciso con l'utente il 28/10/2026).
+     *
+     * Si guarda anche quando la lettura va a vuoto, sull'ultima riuscita: a
+     * pochi minuti dalla fermata, in galleria, e' proprio quando la rete manca.
+     */
+    private fun controllaDiscesa(corsa: Sorvegliata) {
+        if (corsa.preparata) return
+        val minuti = opzioni.avvisoDiscesa?.minuti ?: return
+        val fermata = fermataDiAvviso(corsa) ?: return
+        val nome = fermata.stationName
+        if (fermata.status == StopStatus.CANCELLED) {
+            corsa.preparata = true
+            // Se e' la discesa lo dice la chiusura (`notifyFinished`), e suona li'.
+            if (fermata != corsa.alighting) {
+                annuncia(corsa, "Fermata di $nome soppressa", "Il treno non ferma a $nome.", suona = true)
+            }
+            return
+        }
+        // Gia' passata: troppo tardi per prepararsi, e dirlo sarebbe una beffa.
+        if (fermata.status == StopStatus.DONE || fermata.actualArrival != null) {
+            corsa.preparata = true
+            return
+        }
+        // Finche' non sei partito non c'e' niente da cui scendere, anche su un
+        // tratto piu' corto dei minuti scelti.
+        if (!partito(corsa)) return
+        val previsto = arrivoPrevisto(corsa, fermata) ?: return
+        val secondi = Duration.between(adessoInItalia(), previsto).seconds
+        if (secondi > minuti * 60L) return
+
+        corsa.preparata = true
+        val mancano = (secondi + 59) / 60
+        val quando = when {
+            mancano <= 0 -> "In arrivo a $nome"
+            mancano == 1L -> "A $nome fra un minuto"
+            else -> "A $nome fra $mancano minuti"
+        }
+        val binario = fermata.platform?.let { ", binario $it" }.orEmpty()
+        annuncia(
+            corsa,
+            "Preparati a scendere",
+            "$quando: arrivo previsto alle ${previsto.format(ORA_DEL_GIORNO)}$binario.",
+            suona = true,
+        )
+    }
 
     // -------------------------------------------------------- notifiche
 
@@ -546,14 +733,28 @@ class TrainFollowService : Service() {
             if (vive.size > 1) "${etichetta(corsa)} · $descrizione" else descrizione
         }
 
+        /*
+         * Con una novita' in testa il titolo e' lei — e' quella che si legge a
+         * schermo bloccato quando il telefono suona — e la sua spiegazione apre
+         * il testo esteso, sopra le corse.
+         */
+        val inTesta = novitaInTesta()
+        val esteso = (listOfNotNull(inTesta?.dettaglio) + righe)
+            .takeIf { it.size > 1 }
+            ?.joinToString("\n")
+
+        val suona = daSuonare
+        daSuonare = false
         if (!hasNotificationPermission()) return
         NotificationManagerCompat.from(this).notify(
             NOTIF_ONGOING_ID,
             buildOngoing(
-                titolo(),
+                inTesta?.titolo ?: titolo(),
                 righe.first(),
                 sub,
-                if (righe.size > 1) righe.joinToString("\n") else null,
+                esteso,
+                suona = suona,
+                quando = inTesta?.quando,
             ),
         )
     }
@@ -664,8 +865,9 @@ class TrainFollowService : Service() {
      * Confrontarlo con l'ultimo rilevamento farebbe suonare il telefono a ogni
      * oscillazione di un minuto.
      *
-     * E solo finche' c'e' qualcosa da fare: salito a bordo, se dopo questa tratta
-     * non c'e' un cambio da prendere, si tace (vedi [haUnaCoincidenzaDopo]).
+     * E suona solo finche' c'e' qualcosa da fare: salito a bordo, se dopo questa
+     * tratta non c'e' un cambio da prendere, la novita' si scrive ma tace (vedi
+     * [haUnaCoincidenzaDopo]).
      */
     private fun maybeAlert(corsa: Sorvegliata) {
         val status = corsa.status ?: return
@@ -674,17 +876,21 @@ class TrainFollowService : Service() {
             (boarding.status == StopStatus.DONE || boarding.actualDeparture != null)
 
         /*
-         * **Una volta a bordo si tace, a meno che ci sia un cambio da prendere.**
+         * **A bordo il ritardo non suona, a meno che ci sia un cambio da prendere.**
          *
-         * Deciso con l'utente il 20/09/2026. Su un viaggio diretto, quando sei
-         * salito non c'e' piu' niente su cui agire: il treno ti porta comunque, e
-         * far suonare il telefono a ogni oscillazione del ritardo sarebbe rumore.
-         * Se invece dopo questa tratta ce n'e' un'altra, il ritardo con cui arrivi
-         * e' esattamente cio' che decide se la prendi, e va detto.
+         * Su un viaggio diretto, quando sei salito non c'e' piu' niente su cui
+         * agire: il treno ti porta comunque, e far suonare il telefono a ogni
+         * oscillazione del ritardo sarebbe rumore. Fino al 28/10/2026 a bordo si
+         * taceva del tutto (deciso con l'utente il 20/09/2026); da allora chi sceglie
+         * di farsi seguire fino alla discesa i ritardi li vede aggiornarsi nella
+         * notifica, **in silenzio**, e a suonare e' il «preparati a scendere». Se
+         * invece dopo questa tratta ce n'e' un'altra, il ritardo con cui arrivi
+         * e' esattamente cio' che decide se la prendi, e suona.
          *
          * Il ritardo del treno **successivo**, finche' non ci sali, lo annuncia la
          * sua sorvegliata, con la sua partenza: quella regola non cambia.
          */
+        val aBordoSenzaCambi = salito && !haUnaCoincidenzaDopo(corsa)
         /*
          * Lo scarto che conta e' quello dell'evento che stai aspettando: la tua
          * partenza finche' non sei salito, il tuo arrivo da li' in poi — la stessa
@@ -709,14 +915,13 @@ class TrainFollowService : Service() {
         if (status.state == TrainState.CANCELLED && !corsa.alertedCancellation) {
             corsa.alertedCancellation = true
             corsa.lastAlertedDelay = current
-            emitAlert(corsa, "Il treno è stato soppresso.")
+            annuncia(corsa, "Treno soppresso", null, suona = true)
             return
         }
 
-        // Da qui in giu' si parla di ritardi e binari: a bordo di un diretto non
-        // servono piu' (deciso con l'utente il 20/09/2026), mentre con un cambio
-        // davanti il ritardo con cui arrivi decide se lo prendi.
-        if (salito && !haUnaCoincidenzaDopo(corsa)) return
+        // Da qui in giu' si parla di ritardi e binari. A bordo di un diretto, con
+        // «smetti quando parte», questo e' l'ultimo giro: non c'e' niente da dire.
+        if (aBordoSenzaCambi && opzioni.finoAllaPartenza) return
 
         /*
          * Il binario prima del ritardo. Se cambiano insieme, quello che ti fa
@@ -767,7 +972,16 @@ class TrainFollowService : Service() {
         } else {
             ""
         }
-        emitAlert(corsa, "Da ${describeDelay(previous)} a ${describeDelay(current)}.$tail$stima")
+        annuncia(
+            corsa,
+            when {
+                current > 0 -> "Ritardo di $current min"
+                current < 0 -> "Anticipo di ${-current} min"
+                else -> "Di nuovo in orario"
+            },
+            "Prima: ${describeDelay(previous)}.$tail$stima",
+            suona = !aBordoSenzaCambi,
+        )
     }
 
     /**
@@ -808,14 +1022,11 @@ class TrainFollowService : Service() {
         val previous = corsa.lastAlertedPlatform
         corsa.lastAlertedPlatform = current
         val where = corsa.nomeSalita
-        emitAlert(
-            corsa,
-            if (previous == null) {
-                "Binario $current a $where."
-            } else {
-                "Cambio binario a $where: dal $previous al $current."
-            },
-        )
+        if (previous == null) {
+            annuncia(corsa, "Binario $current a $where", null, suona = true)
+        } else {
+            annuncia(corsa, "Cambio binario: ora il $current", "A $where, prima era il $previous.", suona = true)
+        }
         return true
     }
 
@@ -831,83 +1042,109 @@ class TrainFollowService : Service() {
      */
     private fun notifyFinished(corsa: Sorvegliata) {
         val restano = sorvegliate.count { !it.finita }
-        val discesa = corsa.alighting
+        val discesa = corsa.alighting.takeUnless { opzioni.finoAllaPartenza && corsa === sorvegliate.lastOrNull() }
         val salita = corsa.boarding
         val coda = if (restano > 0) {
-            " Continuo a seguire " + if (restano == 1) "la coincidenza." else "le $restano corse successive."
+            "Continuo a seguire " + if (restano == 1) "la coincidenza." else "le $restano corse successive."
         } else {
-            " Monitoraggio terminato."
+            "Monitoraggio terminato."
         }
-        val body = when {
-            discesa != null && discesa.status == StopStatus.CANCELLED ->
-                "La fermata di ${corsa.nomeDiscesa} è stata soppressa.$coda"
+        if (discesa != null && discesa.status == StopStatus.CANCELLED) {
+            // L'unica chiusura su cui si deve agire: scendi prima, o cambi strada.
+            annuncia(corsa, "Fermata di ${corsa.nomeDiscesa} soppressa", coda, suona = true)
+            return
+        }
+        /*
+         * Le altre chiusure si scrivono e tacciono: sei salito, sei arrivato, o
+         * il treno e' partito senza di te — e in quel caso lo sai gia'.
+         */
+        val titolo = when {
             discesa != null -> {
                 val at = (discesa.actualArrival ?: discesa.effectiveArrival)?.format(ORA_DEL_GIORNO)
-                if (at != null) "Arrivato a ${corsa.nomeDiscesa} alle $at.$coda"
-                else "Arrivato a ${corsa.nomeDiscesa}.$coda"
+                if (at != null) "Arrivato a ${corsa.nomeDiscesa} alle $at" else "Arrivato a ${corsa.nomeDiscesa}"
             }
             salita != null -> {
                 val at = salita.actualDeparture?.format(ORA_DEL_GIORNO)
-                if (at != null) "Partito da ${corsa.nomeSalita} alle $at.$coda"
-                else "Partito da ${corsa.nomeSalita}.$coda"
+                if (at != null) "Partito da ${corsa.nomeSalita} alle $at" else "Partito da ${corsa.nomeSalita}"
             }
-            else -> "Arrivato a ${corsa.status?.destination.orEmpty()}.$coda"
+            else -> "Arrivato a ${corsa.status?.destination.orEmpty()}"
         }
-        emitAlert(corsa, body)
+        annuncia(corsa, titolo, coda, suona = false)
     }
 
     /** Quando di una corsa non si e' mai saputo niente e si smette di chiederlo. */
     private fun notifyMai(corsa: Sorvegliata) {
-        emitAlert(
+        annuncia(
             corsa,
+            "Nessuna notizia del treno",
             "Di questa corsa non risulta nulla: nessuna fonte la conosce, o la rete non " +
                 "rispondeva. Ho smesso di controllarla — riapri la corsa e tocca di nuovo " +
                 "la campanella per riprovare.",
+            suona = true,
         )
     }
 
     private fun notifyStoppedByBudget() {
-        if (!hasNotificationPermission()) return
-        val body = "Android limita a 6 ore al giorno il monitoraggio in background. " +
-            "Riapri l'app e tocca di nuovo la campanella per riprendere."
-        NotificationManagerCompat.from(this).notify(
-            // Fuori dalla fascia riservata agli avvisi delle corse ([emitAlert]),
-            // che parte da NOTIF_ALERT_ID: questo messaggio riguarda il servizio,
-            // non un treno, e non deve poter sostituire — o essere sostituito da —
-            // l'avviso di una corsa.
-            NOTIF_ALERT_ID + ALERT_PER_CORSA,
-            NotificationCompat.Builder(this, CHANNEL_ALERTS)
-                .setSmallIcon(R.mipmap.ic_launcher_foreground)
-                .setContentTitle("Monitoraggio interrotto")
-                .setContentText(body)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-                .setAutoCancel(true)
-                .setContentIntent(openAppIntent())
-                .build(),
+        annuncia(
+            null,
+            "Monitoraggio interrotto",
+            "Android limita a 6 ore al giorno il monitoraggio in background. " +
+                "Riapri l'app e tocca di nuovo la campanella per riprendere.",
+            suona = true,
         )
     }
 
-    private fun emitAlert(corsa: Sorvegliata, body: String) {
-        if (!hasNotificationPermission()) return
-        NotificationManagerCompat.from(this).notify(
-            /*
-             * Un id per corsa, non uno per tutte. Su un viaggio con cambio due
-             * tratte possono avere qualcosa da dire nello stesso giro — la prima
-             * e' arrivata, la seconda ha preso ritardo — e con un id solo la
-             * seconda notifica sostituiva la prima: l'utente ne vedeva una, e
-             * dell'altra non restava traccia.
-             */
-            NOTIF_ALERT_ID + corsa.numero.hashCode().absoluteValue % ALERT_PER_CORSA,
-            NotificationCompat.Builder(this, CHANNEL_ALERTS)
-                .setSmallIcon(R.mipmap.ic_launcher_foreground)
-                .setContentTitle(etichetta(corsa))
-                .setContentText(body)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-                .setAutoCancel(true)
-                .setContentIntent(openAppIntent())
-                .build(),
-        )
+    /**
+     * Una novita': va in testa alla notifica al prossimo aggiornamento, e se
+     * [suona] lo fa suonare e vibrare. Non e' una notifica nuova — e' la stessa,
+     * riscritta.
+     *
+     * Cosa suona, deciso con l'utente il 28/10/2026: cio' su cui si agisce. Binario
+     * e ritardo **prima di salire**, la soppressione, il «preparati a scendere», e
+     * a bordo il ritardo solo se c'e' una coincidenza che dipende da lui. Il resto
+     * — il ritardo a bordo di un diretto, la partenza, l'arrivo — si scrive e
+     * tace.
+     *
+     * Due novita' nello stesso giro, una sola in testa: una silenziosa non copre
+     * quella che sta per suonare, che altrimenti suonerebbe per un testo che non
+     * si vede.
+     */
+    private fun annuncia(corsa: Sorvegliata?, titolo: String, dettaglio: String?, suona: Boolean) {
+        if (!suona && daSuonare) return
+        // In un viaggio la novita' dice di quale treno parla.
+        val chi = corsa?.takeIf { sorvegliate.size > 1 }?.let { "${etichetta(it)} · " }.orEmpty()
+        novita = Novita(chi + titolo, dettaglio, System.currentTimeMillis())
+        if (suona) daSuonare = true
+    }
+
+    /**
+     * La novita' resta in testa per [NOVITA_IN_TESTA_MS], poi lascia il posto al
+     * nome della corsa. Non si perde niente: ritardo e binario li scrive gia' la
+     * riga sotto, aggiornata a ogni giro, e una novita' vecchia di mezz'ora in
+     * testa direbbe una cosa che non e' piu' vera.
+     */
+    private fun novitaInTesta(): Novita? =
+        novita?.takeIf { System.currentTimeMillis() - it.quando < NOVITA_IN_TESTA_MS }
+
+    /**
+     * La notifica dopo l'ultimo giro: non sparisce, diventa l'ultimo messaggio —
+     * «Arrivato a Lecco alle 19:42», «Partito da Milano Centrale alle 18:11» — e
+     * si puo' scorrere via.
+     */
+    private fun buildFinale(): Notification {
+        val ultima = novita
+        val testo = ultima?.dettaglio ?: "Monitoraggio terminato."
+        return NotificationCompat.Builder(this, CHANNEL_SEGUI)
+            .setSmallIcon(R.mipmap.ic_launcher_foreground)
+            .setContentTitle(ultima?.titolo ?: titolo())
+            .setContentText(testo)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(testo))
+            .setGroup(GRUPPO_SEGUI)
+            .setSilent(!daSuonare)
+            .setOnlyAlertOnce(!daSuonare)
+            .setAutoCancel(true)
+            .setContentIntent(openAppIntent())
+            .build()
     }
 
     private fun buildOngoing(
@@ -916,16 +1153,30 @@ class TrainFollowService : Service() {
         sub: String?,
         /** Le altre corse del viaggio: si leggono aprendo la notifica. */
         esteso: String?,
+        /** Vero solo per una novita' che deve farsi sentire: vedi [annuncia]. */
+        suona: Boolean,
+        /** L'ora della novita' in testa, che la notifica mostra. */
+        quando: Long? = null,
     ): Notification =
-        NotificationCompat.Builder(this, CHANNEL_ONGOING)
+        NotificationCompat.Builder(this, CHANNEL_SEGUI)
             .setSmallIcon(R.mipmap.ic_launcher_foreground)
             .setContentTitle(title)
             .setContentText(text)
             .setSubText(sub)
             .apply { esteso?.let { setStyle(NotificationCompat.BigTextStyle().bigText(it)) } }
+            .apply { if (quando != null) setWhen(quando).setShowWhen(true) else setShowWhen(false) }
             .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            /*
+             * Il canale suona; ogni aggiornamento dice se stavolta deve farlo.
+             * `setSilent` e non solo `setOnlyAlertOnce`: quest'ultimo tace sugli
+             * aggiornamenti ma suona alla prima pubblicazione, e la prima e'
+             * «Ricerca dello stato in corso…». Il gruppo e' fisso perche'
+             * `setSilent` senza gruppo ne inventa uno, e la notifica cambierebbe
+             * gruppo a ogni avviso.
+             */
+            .setGroup(GRUPPO_SEGUI)
+            .setSilent(!suona)
+            .setOnlyAlertOnce(!suona)
             .setContentIntent(openAppIntent())
             .addAction(
                 0,
@@ -1007,24 +1258,46 @@ class TrainFollowService : Service() {
     private fun hasNotificationPermission(): Boolean =
         NotificationManagerCompat.from(this).areNotificationsEnabled()
 
+    /** Chi smette di seguire non vuole un messaggio di commiato: la notifica se ne va. */
     private fun stopFollowing() {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        chiudi()
+    }
+
+    /**
+     * Fine naturale, o imposta da Android: la notifica resta e diventa l'ultimo
+     * messaggio ([buildFinale]). Va staccata dal servizio **prima** di
+     * riscriverla, altrimenti se ne andrebbe con lui.
+     */
+    private fun termina() {
+        val finale = buildFinale()
+        stopForeground(STOP_FOREGROUND_DETACH)
+        if (hasNotificationPermission()) NotificationManagerCompat.from(this).notify(NOTIF_ONGOING_ID, finale)
+        chiudi()
+    }
+
+    private fun chiudi() {
         pollJob?.cancel()
         releaseWakeLock()
         sorvegliate = emptyList()
+        novita = null
+        daSuonare = false
         _followed.value = emptySet()
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        _opzioni.value = null
         stopSelf()
     }
 
     override fun onDestroy() {
         releaseWakeLock()
         _followed.value = emptySet()
+        _opzioni.value = null
         scope.cancel()
         super.onDestroy()
     }
 
     companion object {
         private const val ACTION_STOP = "it.zawardo.treni.FOLLOW_STOP"
+        private const val ACTION_AGGIORNA = "it.zawardo.treni.FOLLOW_AGGIORNA"
         private const val EXTRA_TRATTE = "tratte"
 
         /** Letti da MainActivity per aprire direttamente cio' che si sta seguendo. */
@@ -1035,17 +1308,30 @@ class TrainFollowService : Service() {
         /** La tratta della corsa sola, per aprirla sapendo salita e discesa. */
         const val EXTRA_OPEN_TRATTA = "open_train_tratta"
 
-        private const val CHANNEL_ONGOING = "follow_ongoing"
-        private const val CHANNEL_ALERTS = "follow_alerts"
-        private const val NOTIF_ONGOING_ID = 1001
-        private const val NOTIF_ALERT_ID = 1002
+        private const val EXTRA_OPZIONI = "opzioni"
+
+        /** Il canale della notifica unica: suona, ma solo quando [annuncia] lo chiede. */
+        private const val CHANNEL_SEGUI = "segui_treno"
 
         /**
-         * Quanti id distinti riservare agli avvisi delle corse seguite: vedi
-         * [emitAlert]. Un viaggio ne ha al piu' tre o quattro, e restano tutti
-         * sopra [NOTIF_ONGOING_ID] senza avvicinarsi ad altri id dell'app.
+         * I due canali di prima del 28/10/2026, la permanente muta e gli avvisi a
+         * parte. Si cancellano: restando, comparirebbero nelle impostazioni di
+         * Android come interruttori che non comandano piu' niente.
          */
-        private const val ALERT_PER_CORSA = 50
+        private val CANALI_DISMESSI = listOf("follow_ongoing", "follow_alerts")
+
+        private const val GRUPPO_SEGUI = "segui_treno"
+        private const val NOTIF_ONGOING_ID = 1001
+
+        /** Quanto una novita' resta in testa alla notifica: vedi `novitaInTesta`. */
+        private const val NOVITA_IN_TESTA_MS = 10 * 60_000L
+
+        /**
+         * Sotto questo anticipo il «preparati a scendere» non anticipa il giro:
+         * vuol dire che l'istante e' gia' passato e si aspetta la partenza, e
+         * risvegliarsi ogni secondo per scoprirlo sarebbe un ciclo a vuoto.
+         */
+        private const val ANTICIPO_MINIMO_MS = 5_000L
 
         /** Ultimi dieci minuti: qui cambiano binario e ritardo, si guarda spesso. */
         private const val POLL_NEAR_MS = 60_000L
@@ -1085,42 +1371,54 @@ class TrainFollowService : Service() {
         private val _followed = MutableStateFlow<Set<String>>(emptySet())
         val followed: StateFlow<Set<String>> = _followed.asStateFlow()
 
-        /** Una corsa sola: dal tabellone, dalla ricerca per numero, dal dettaglio. */
-        fun start(
-            context: Context,
+        /** Le scelte in corso, per riaprire il pannello della campanella com'era. */
+        private val _opzioni = MutableStateFlow<OpzioniSegui?>(null)
+        val opzioni: StateFlow<OpzioniSegui?> = _opzioni.asStateFlow()
+
+        /** La tratta di una corsa sola: dal tabellone, dalla ricerca per numero, dal dettaglio. */
+        fun trattaSola(
             trainNumber: String,
             date: LocalDate,
             boardingRfi: String? = null,
             boardingName: String? = null,
-        ) {
-            start(
-                context,
-                listOf(
-                    TrattaViaggio(
-                        numero = trainNumber,
-                        etichetta = "Treno $trainNumber",
-                        treno = true,
-                        giornoEpoch = date.toEpochDay(),
-                        salitaRfi = boardingRfi,
-                        salitaNome = boardingName.orEmpty(),
-                        // Nessuna discesa dichiarata: il monitoraggio si chiude
-                        // alla partenza da dove sali, come ha sempre fatto.
-                        discesaRfi = null,
-                        discesaNome = "",
-                        // Orari ignoti: qui non c'e' un viaggio, c'e' un numero.
-                        partenzaEpochSec = 0L,
-                        arrivoEpochSec = 0L,
-                    ),
-                ),
-            )
-        }
+            alightingRfi: String? = null,
+            alightingName: String? = null,
+        ) = TrattaViaggio(
+            numero = trainNumber,
+            etichetta = "Treno $trainNumber",
+            treno = true,
+            giornoEpoch = date.toEpochDay(),
+            salitaRfi = boardingRfi,
+            salitaNome = boardingName.orEmpty(),
+            // Dal tabellone una discesa non c'e': se si segue oltre la
+            // partenza la si ricava dalle scelte, vedi `discesaDi`.
+            discesaRfi = alightingRfi,
+            discesaNome = alightingName.orEmpty(),
+            // Orari ignoti: qui non c'e' un viaggio, c'e' un numero.
+            partenzaEpochSec = 0L,
+            arrivoEpochSec = 0L,
+        )
 
         /** Il viaggio intero: le corse si seguono insieme e si dimettono una per volta. */
-        fun start(context: Context, tratte: List<TrattaViaggio>) {
+        fun start(context: Context, tratte: List<TrattaViaggio>, opzioni: OpzioniSegui = OpzioniSegui()) {
             if (tratte.isEmpty()) return
             val intent = Intent(context, TrainFollowService::class.java)
                 .putExtra(EXTRA_TRATTE, tratte.comeJson())
+                .putExtra(EXTRA_OPZIONI, opzioni.comeJson())
             ContextCompat.startForegroundService(context, intent)
+        }
+
+        /**
+         * Le scelte nuove per cio' che si sta gia' seguendo, qualunque sia: dal
+         * dettaglio di un treno di un viaggio seguito, «Aggiorna» non deve
+         * sostituire il viaggio con quel treno solo.
+         */
+        fun aggiorna(context: Context, opzioni: OpzioniSegui) {
+            context.startService(
+                Intent(context, TrainFollowService::class.java)
+                    .setAction(ACTION_AGGIORNA)
+                    .putExtra(EXTRA_OPZIONI, opzioni.comeJson()),
+            )
         }
 
         fun stop(context: Context) {
@@ -1133,19 +1431,24 @@ class TrainFollowService : Service() {
             val nm = context.getSystemService(NotificationManager::class.java) ?: return
             nm.createNotificationChannel(
                 NotificationChannel(
-                    CHANNEL_ONGOING,
+                    CHANNEL_SEGUI,
                     "Treno seguito",
-                    // Silenziosa: e' un cruscotto sempre presente, non un avviso.
-                    NotificationManager.IMPORTANCE_LOW,
-                ).apply { description = "Notifica permanente con la tua partenza aggiornata" },
-            )
-            nm.createNotificationChannel(
-                NotificationChannel(
-                    CHANNEL_ALERTS,
-                    "Avvisi ritardo",
+                    /*
+                     * Un canale che suona, per una notifica che quasi sempre tace:
+                     * l'importanza di un canale l'app non la puo' cambiare per un
+                     * singolo invio, il silenzio si'. Vedi `buildOngoing`.
+                     */
                     NotificationManager.IMPORTANCE_DEFAULT,
-                ).apply { description = "Avvisa quando lo scarto cambia di oltre 3 minuti" },
+                ).apply {
+                    description = "La tua partenza aggiornata. Suona per binario, ritardo prima " +
+                        "di salire, soppressione e «preparati a scendere»"
+                    enableVibration(true)
+                },
             )
+            // Un canale con sopra la notifica di un foreground service non si
+            // puo' cancellare: succede solo aggiornando l'app mentre segue, e li'
+            // si riprova al prossimo avvio.
+            CANALI_DISMESSI.forEach { runCatching { nm.deleteNotificationChannel(it) } }
         }
     }
 }

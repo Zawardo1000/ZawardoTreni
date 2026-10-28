@@ -1,11 +1,6 @@
 package it.zawardo.treni.ui.train
 
 import it.zawardo.treni.ui.common.GIORNO_BREVE
-import android.Manifest
-import android.content.pm.PackageManager
-import android.os.Build
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -16,8 +11,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.NotificationsActive
-import androidx.compose.material.icons.filled.NotificationsNone
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
@@ -37,13 +30,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import it.zawardo.treni.service.TrainFollowService
+import it.zawardo.treni.service.fermateDiDiscesa
+import it.zawardo.treni.ui.common.CampanellaSegui
+import it.zawardo.treni.domain.model.indiceFermata
 import it.zawardo.treni.ui.common.TreniTopBar
 import it.zawardo.treni.ui.theme.TreniBrand
 import it.zawardo.treni.domain.model.oggiInItalia
@@ -93,23 +88,13 @@ fun TrainDetailScreen(
     // dalla notifica ci si aspetta il percorso aggiornato, non l'ultimo noto.
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.refresh() }
 
-    // Su Android 13+ senza questo permesso il servizio partirebbe muto:
-    // notifica permanente invisibile e nessun avviso. Meglio chiederlo prima.
-    val notificationLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        if (granted) TrainFollowService.start(context, trainNumber, date, boardingRfi, boardingName)
-    }
-    val requestNotifications: () -> Unit = {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        } else {
-            TrainFollowService.start(context, trainNumber, date, boardingRfi, boardingName)
-        }
-    }
+    /*
+     * La corsa come la segue il servizio, discesa compresa quando si arriva da
+     * un viaggio: e' fin li' che la si segue se non si smette alla partenza.
+     */
+    val trattaSeguita = TrainFollowService.trattaSola(
+        trainNumber, date, boardingRfi, boardingName, alightingRfi, alightingName,
+    )
 
     Scaffold(
         topBar = {
@@ -147,22 +132,20 @@ fun TrainDetailScreen(
                         state.status!!.state != TrainState.ARRIVED &&
                         date == oggiInItalia()
                     if (followable) {
-                        IconButton(
-                            onClick = {
-                                if (isFollowing) {
-                                    TrainFollowService.stop(context)
-                                } else {
-                                    requestNotifications()
-                                }
-                            },
-                        ) {
-                            Icon(
-                                if (isFollowing) Icons.Filled.NotificationsActive
-                                else Icons.Filled.NotificationsNone,
-                                contentDescription = if (isFollowing) "Smetti di seguire" else "Segui questo treno",
-                                tint = if (isFollowing) TreniBrand.star else LocalContentColor.current,
-                            )
-                        }
+                        val status = state.status!!
+                        CampanellaSegui(
+                            seguendo = isFollowing,
+                            descrizione = "Segui questo treno",
+                            titolo = "Segui ${status.label.ifBlank { "il treno $trainNumber" }}",
+                            ultimaSalita = boardingName
+                                ?: status.stops.getOrNull(status.indiceFermata(boardingRfi, boardingAt))?.stationName
+                                ?: status.origin.orEmpty(),
+                            discesa = alightingName,
+                            viaggio = false,
+                            fermate = fermateDiDiscesa(trattaSeguita, status),
+                            avvia = { TrainFollowService.start(context, listOf(trattaSeguita), it) },
+                            ferma = { TrainFollowService.stop(context) },
+                        )
                     }
                     if (state.refreshing) {
                         CircularProgressIndicator(

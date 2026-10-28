@@ -2,11 +2,6 @@ package it.zawardo.treni.ui.viaggio
 
 import it.zawardo.treni.ui.common.ORA_DEL_GIORNO
 import it.zawardo.treni.ui.common.GIORNO_BREVE
-import android.Manifest
-import android.content.pm.PackageManager
-import android.os.Build
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -30,8 +25,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.DirectionsWalk
 import androidx.compose.material.icons.filled.DirectionsBus
-import androidx.compose.material.icons.filled.NotificationsActive
-import androidx.compose.material.icons.filled.NotificationsNone
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
@@ -75,7 +68,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -95,6 +87,8 @@ import it.zawardo.treni.domain.model.indiceFermata
 import it.zawardo.treni.domain.model.primaDellaSalita
 import it.zawardo.treni.domain.model.soppressione
 import it.zawardo.treni.service.TrainFollowService
+import it.zawardo.treni.service.fermateDiDiscesa
+import it.zawardo.treni.ui.common.CampanellaSegui
 import it.zawardo.treni.ui.TrattaViaggio
 import it.zawardo.treni.ui.common.scartoVisibile
 import it.zawardo.treni.ui.common.TreniTopBar
@@ -192,23 +186,8 @@ fun ViaggioScreen(
      * avrebbe mai niente da notificare, e il servizio resterebbe acceso ad
      * aspettare un ritardo che nessuno pubblichera' mai.
      */
-    val tratteDaSeguire = state.tratte
-        .filter { it.tratta.numero != null && it.status?.realtime == true }
-        .map { it.tratta }
-    val avvia: () -> Unit = { TrainFollowService.start(context, tratteDaSeguire) }
-    val notificationLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { granted -> if (granted) avvia() }
-    val chiediNotifiche: () -> Unit = {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        } else {
-            avvia()
-        }
-    }
+    val daSeguire = state.tratte.filter { it.tratta.numero != null && it.status?.realtime == true }
+    val tratteDaSeguire = daSeguire.map { it.tratta }
 
     val primo = tratte.first()
     val ultimo = tratte.last()
@@ -243,18 +222,22 @@ fun ViaggioScreen(
                             t.status?.realtime == true &&
                             t.status?.state != TrainState.ARRIVED
                     }
-                    if (seguibile) {
-                        IconButton(
-                            onClick = { if (isFollowing) TrainFollowService.stop(context) else chiediNotifiche() },
-                        ) {
-                            Icon(
-                                if (isFollowing) Icons.Filled.NotificationsActive
-                                else Icons.Filled.NotificationsNone,
-                                contentDescription = if (isFollowing) "Smetti di seguire"
-                                else "Segui questo viaggio",
-                                tint = if (isFollowing) TreniBrand.star else LocalContentColor.current,
-                            )
-                        }
+                    if (seguibile && daSeguire.isNotEmpty()) {
+                        val piuTreni = daSeguire.size > 1
+                        CampanellaSegui(
+                            seguendo = isFollowing,
+                            descrizione = "Segui questo viaggio",
+                            titolo = if (piuTreni) "Segui il viaggio"
+                            else "Segui ${daSeguire.first().status?.label ?: daSeguire.first().tratta.etichetta}",
+                            ultimaSalita = tratteDaSeguire.last().salitaNome,
+                            discesa = tratteDaSeguire.last().discesaNome.ifBlank { null },
+                            viaggio = piuTreni,
+                            fermate = daSeguire.flatMap { t ->
+                                t.status?.let { fermateDiDiscesa(t.tratta, it) }.orEmpty()
+                            },
+                            avvia = { TrainFollowService.start(context, tratteDaSeguire, it) },
+                            ferma = { TrainFollowService.stop(context) },
+                        )
                     }
                     if (state.refreshing) {
                         CircularProgressIndicator(

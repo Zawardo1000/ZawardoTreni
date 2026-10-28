@@ -4,7 +4,9 @@ import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
+import it.zawardo.treni.service.AvvisoDiscesa
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -56,6 +58,27 @@ class SettingsStore(private val context: Context) {
 
     suspend fun setViaggiMisti(enabled: Boolean) {
         context.dataStore.edit { it[KEY_VIAGGI_MISTI] = enabled }
+    }
+
+    /**
+     * Le ultime scelte del pannello di «Segui treno», che lo riaprono com'era.
+     * La fermata no: e' di quel viaggio, e su un altro non esiste.
+     */
+    val preferenzeSegui: Flow<PreferenzeSegui> =
+        context.dataStore.data.map {
+            PreferenzeSegui(
+                finoAllaPartenza = it[KEY_SEGUI_FINO_PARTENZA] ?: true,
+                avvisoDiscesa = it[KEY_SEGUI_AVVISO_DISCESA] ?: false,
+                minuti = it[KEY_SEGUI_MINUTI] ?: AvvisoDiscesa.MINUTI_PREDEFINITI,
+            )
+        }.distinctUntilChanged()
+
+    suspend fun setPreferenzeSegui(preferenze: PreferenzeSegui) {
+        context.dataStore.edit {
+            it[KEY_SEGUI_FINO_PARTENZA] = preferenze.finoAllaPartenza
+            it[KEY_SEGUI_AVVISO_DISCESA] = preferenze.avvisoDiscesa
+            it[KEY_SEGUI_MINUTI] = preferenze.minuti
+        }
     }
 
     /**
@@ -114,5 +137,14 @@ class SettingsStore(private val context: Context) {
         val KEY_DIRECT_ONLY = booleanPreferencesKey("direct_only")
         val KEY_VIAGGI_MISTI = booleanPreferencesKey("viaggi_misti")
         val KEY_SOURCES = stringSetPreferencesKey("enabled_sources")
+        val KEY_SEGUI_FINO_PARTENZA = booleanPreferencesKey("segui_fino_alla_partenza")
+        val KEY_SEGUI_AVVISO_DISCESA = booleanPreferencesKey("segui_avviso_discesa")
+        val KEY_SEGUI_MINUTI = intPreferencesKey("segui_minuti_discesa")
     }
 }
+
+data class PreferenzeSegui(
+    val finoAllaPartenza: Boolean = true,
+    val avvisoDiscesa: Boolean = false,
+    val minuti: Int = AvvisoDiscesa.MINUTI_PREDEFINITI,
+)
