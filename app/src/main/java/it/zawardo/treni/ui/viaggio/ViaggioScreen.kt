@@ -222,7 +222,8 @@ fun ViaggioScreen(
                             t.status?.realtime == true &&
                             t.status?.state != TrainState.ARRIVED
                     }
-                    if (seguibile && daSeguire.isNotEmpty()) {
+                    // Chi lo sta seguendo deve poter smettere anche a treno arrivato.
+                    if ((seguibile || isFollowing) && daSeguire.isNotEmpty()) {
                         val piuTreni = daSeguire.size > 1
                         CampanellaSegui(
                             seguendo = isFollowing,

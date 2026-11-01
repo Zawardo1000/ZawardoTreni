@@ -1,17 +1,21 @@
 package it.zawardo.treni.service
 
 import it.zawardo.treni.ui.common.ORA_DEL_GIORNO
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -36,16 +40,20 @@ import it.zawardo.treni.ui.TrattaViaggio
 import it.zawardo.treni.ui.comeJson
 import it.zawardo.treni.ui.tratteDaJson
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Duration
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -81,7 +89,8 @@ import java.time.LocalDateTime
  * **Perche' il wake lock.** Un foreground service tiene vivo il processo ma non
  * tiene sveglia la CPU: `delay()` non e' una sveglia. A schermo spento il giro
  * salta e riprende solo riaccendendo, che e' precisamente il modo in cui questa
- * funzione risulta inutile.
+ * funzione risulta inutile. Ma tenerla sveglia serve solo a ridosso di un evento:
+ * prima dorme, e a svegliarla e' una sveglia di sistema — vedi [dormi].
  *
  * **Come si contiene il consumo.** Non riducendo l'affidabilita', ma diradando
  * le chiamate quando non servono: il costo dominante e' la radio che si accende,
@@ -248,11 +257,29 @@ class TrainFollowService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
 
+    /** Interrompe l'attesa del giro quando suona la sveglia: vedi [dormi]. */
+    private val risveglio = Channel<Unit>(Channel.CONFLATED)
+
+    private val svegliaDelGiro = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            // Il sistema tiene sveglia la CPU solo finche' dura questo metodo.
+            if (pollJob?.isActive != true) return
+            acquireWakeLock()
+            risveglio.trySend(Unit)
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         createChannels(this)
+        ContextCompat.registerReceiver(
+            this,
+            svegliaDelGiro,
+            IntentFilter(ACTION_GIRO),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -287,11 +314,14 @@ class TrainFollowService : Service() {
         daSuonare = false
         lastPollAt = null
 
+        // L'ultimo messaggio del viaggio di prima: da qui parla quello nuovo.
+        NotificationManagerCompat.from(this).cancel(NOTIF_FINALE_ID)
         startForegroundSafely(
             buildOngoing(titolo(), "Ricerca dello stato in corso…", null, null, suona = false),
         )
         _followed.value = tratte.mapNotNull { it.numero }.toSet()
         acquireWakeLock()
+        armaGuardia()
         startPolling()
 
         // REDELIVER e non STICKY: con STICKY il sistema puo' riavviare il servizio
@@ -352,6 +382,11 @@ class TrainFollowService : Service() {
             }.getOrDefault(DataSource.defaultEnabled)
 
             while (isActive) {
+                withContext(Dispatchers.Main.immediate) {
+                    getSystemService(AlarmManager::class.java)?.cancel(svegliaGiro())
+                    risveglio.tryReceive()
+                    acquireWakeLock()
+                }
                 val ora = System.currentTimeMillis()
                 /*
                  * Solo le corse scadute. Ognuna ha la sua cadenza: quella su cui
@@ -377,6 +412,8 @@ class TrainFollowService : Service() {
                                 origine = corsa.tratta.origineRfi,
                             )
                         }.getOrNull()
+                        // Un giro annullato non ha risolto niente: vedi sotto.
+                        ensureActive()
                         corsa.risolta = true
                     }
 
@@ -430,6 +467,13 @@ class TrainFollowService : Service() {
                     }.getOrNull()
 
                     /*
+                     * `runCatching` si mangia anche l'annullamento: senza questo
+                     * controllo un giro annullato a meta' chiamata crede che la
+                     * fonte abbia taciuto, e prosegue come se niente fosse.
+                     */
+                    ensureActive()
+
+                    /*
                      * La scadenza si sposta anche quando la fonte tace, e prima
                      * di ogni altra cosa: senza, una corsa che non risponde
                      * resterebbe eternamente scaduta e il ciclo la richiederebbe
@@ -471,21 +515,34 @@ class TrainFollowService : Service() {
                     corsa.prossimoGiro = prossimoGiro(corsa)
                 }
 
-                val vive = sorvegliate.filter { !it.finita }
-                if (vive.isEmpty()) {
-                    termina()
-                    return@launch
-                }
+                /*
+                 * La notifica si scrive sul thread principale, lo stesso di «Smetti
+                 * di seguire», cosi' i due non si incrociano: un giro annullato
+                 * qui non entra. Provato il 31/10/2026 con la chiamata appesa:
+                 * l'annullamento svegliava il giro mentre `chiudi` stava ancora
+                 * rilasciando il wake lock, e il giro ripubblicava la notifica a
+                 * servizio chiuso, non piu' scorribile e col pulsante che non
+                 * comandava piu' niente.
+                 */
+                val attesa = withContext(Dispatchers.Main.immediate) {
+                    val vive = sorvegliate.filter { !it.finita }
+                    if (vive.isEmpty()) {
+                        termina()
+                        return@withContext null
+                    }
 
-                if (daFare.isNotEmpty()) {
-                    updateOngoing(vive)
-                    _followed.value = vive.map { it.numero }.toSet()
-                }
+                    if (daFare.isNotEmpty()) {
+                        armaGuardia()
+                        updateOngoing(vive)
+                        _followed.value = vive.map { it.numero }.toSet()
+                    }
 
-                // Si dorme fino alla prima scadenza, non un secondo di piu'.
-                val attesa = (vive.minOf { it.prossimoGiro } - System.currentTimeMillis())
-                    .coerceIn(1_000L, POLL_FAR_MS)
-                delay(attesa)
+                    // Si dorme fino alla prima scadenza, non un secondo di piu'.
+                    (vive.minOf { it.prossimoGiro } - System.currentTimeMillis())
+                        .coerceIn(1_000L, POLL_FAR_MS)
+                        .also { if (vive.none(::aRidosso)) dormi(it) }
+                } ?: return@launch
+                withTimeoutOrNull(attesa) { risveglio.receive() }
             }
         }
     }
@@ -537,7 +594,9 @@ class TrainFollowService : Service() {
         if (discesa != null) {
             return discesa.status == StopStatus.DONE ||
                 discesa.status == StopStatus.CANCELLED ||
-                discesa.actualArrival != null
+                discesa.actualArrival != null ||
+                corsa.status?.state == TrainState.ARRIVED ||
+                arrivoMaiRilevato(corsa, discesa)
         }
         val salita = corsa.boarding
         if (salita != null) {
@@ -547,6 +606,51 @@ class TrainFollowService : Service() {
         }
         return corsa.status?.state == TrainState.ARRIVED
     }
+
+    /**
+     * La fonte risponde, ma dell'arrivo non dice niente ben oltre l'ora prevista:
+     * un capolinea senza rilevamento non ha fermate dopo di se' che lo chiudano, e
+     * il servizio resterebbe acceso fino al limite di Android.
+     */
+    private fun arrivoMaiRilevato(corsa: Sorvegliata, discesa: Stop): Boolean =
+        arrivoPrevisto(corsa, discesa)
+            ?.plusMinutes(MARGINE_ARRIVO_NON_RILEVATO)
+            ?.isBefore(adessoInItalia()) == true
+
+    /**
+     * A meno di [MINUTI_SVEGLI] minuti dall'evento atteso o dal «preparati a
+     * scendere» la CPU resta sveglia, perche' li' l'avviso non puo' tardare. Di un
+     * evento che non si sa quando sia non si puo' dire che sia lontano.
+     */
+    private fun aRidosso(corsa: Sorvegliata): Boolean {
+        val evento = corsa.prossimoEvento() ?: return true
+        val adesso = adessoInItalia()
+        return listOfNotNull(evento, istanteAvviso(corsa))
+            .any { Duration.between(adesso, it).toMinutes() < MINUTI_SVEGLI }
+    }
+
+    /**
+     * Lontano dagli eventi il wake lock si lascia: la CPU si spegne fra un giro e
+     * l'altro, e a riaccenderla e' la sveglia. Inesatta, perche' quella esatta da
+     * Android 14 l'utente deve autorizzarla a mano: da accesa il giro parte comunque
+     * in orario, da spenta puo' tardare fino al 75% dell'attesa, che lontano dagli
+     * eventi e' sopportabile. Vedi [aRidosso].
+     */
+    private fun dormi(attesa: Long) {
+        getSystemService(AlarmManager::class.java)?.setAndAllowWhileIdle(
+            AlarmManager.ELAPSED_REALTIME_WAKEUP,
+            SystemClock.elapsedRealtime() + attesa,
+            svegliaGiro(),
+        )
+        releaseWakeLock()
+    }
+
+    private fun svegliaGiro(): PendingIntent = PendingIntent.getBroadcast(
+        this,
+        1,
+        Intent(ACTION_GIRO).setPackage(packageName),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
 
     /**
      * Frequenza adattiva. Il consumo dipende soprattutto da quante volte si
@@ -923,6 +1027,10 @@ class TrainFollowService : Service() {
         // «smetti quando parte», questo e' l'ultimo giro: non c'e' niente da dire.
         if (aBordoSenzaCambi && opzioni.finoAllaPartenza) return
 
+        // Corsa conclusa: un ritardo che suonasse adesso prenderebbe il posto di
+        // «Arrivato», che nello stesso giro tace (`annuncia`).
+        if (haFinito(corsa)) return
+
         /*
          * Il binario prima del ritardo. Se cambiano insieme, quello che ti fa
          * alzare e camminare e' il binario; il ritardo resta da dire e lo dira'
@@ -1059,6 +1167,9 @@ class TrainFollowService : Service() {
          * il treno e' partito senza di te — e in quel caso lo sai gia'.
          */
         val titolo = when {
+            discesa != null && !corsa.senzaRilevamenti && discesa.status != StopStatus.DONE &&
+                discesa.actualArrival == null && corsa.status?.state != TrainState.ARRIVED ->
+                "Arrivo a ${corsa.nomeDiscesa} non rilevato"
             discesa != null -> {
                 val at = (discesa.actualArrival ?: discesa.effectiveArrival)?.format(ORA_DEL_GIORNO)
                 if (at != null) "Arrivato a ${corsa.nomeDiscesa} alle $at" else "Arrivato a ${corsa.nomeDiscesa}"
@@ -1167,6 +1278,12 @@ class TrainFollowService : Service() {
             .apply { if (quando != null) setWhen(quando).setShowWhen(true) else setShowWhen(false) }
             .setOngoing(true)
             /*
+             * La scadenza la conta il sistema, anche ad app morta, e ogni giro la
+             * sposta. Finche' il servizio vive la notifica e' protetta; se il
+             * servizio non c'e' piu', se ne va da sola invece di restare per giorni.
+             */
+            .setTimeoutAfter(SCADENZA_PERMANENTE_MS)
+            /*
              * Il canale suona; ogni aggiornamento dice se stavolta deve farlo.
              * `setSilent` e non solo `setOnlyAlertOnce`: quest'ultimo tace sugli
              * aggiornamenti ma suona alla prima pubblicazione, e la prima e'
@@ -1258,26 +1375,60 @@ class TrainFollowService : Service() {
     private fun hasNotificationPermission(): Boolean =
         NotificationManagerCompat.from(this).areNotificationsEnabled()
 
-    /** Chi smette di seguire non vuole un messaggio di commiato: la notifica se ne va. */
+    /**
+     * Chi smette di seguire non vuole un messaggio di commiato: la notifica se ne va.
+     *
+     * Anche a mano, perche' `stopForeground` toglie solo la notifica di un servizio
+     * in primo piano: se quello di prima non c'e' piu' e il tocco ne ha avviato uno
+     * nuovo, una notifica rimasta indietro non se ne andrebbe mai.
+     */
     private fun stopFollowing() {
         stopForeground(STOP_FOREGROUND_REMOVE)
+        NotificationManagerCompat.from(this).cancel(NOTIF_ONGOING_ID)
         chiudi()
     }
 
     /**
-     * Fine naturale, o imposta da Android: la notifica resta e diventa l'ultimo
-     * messaggio ([buildFinale]). Va staccata dal servizio **prima** di
-     * riscriverla, altrimenti se ne andrebbe con lui.
+     * Fine naturale, o imposta da Android: resta l'ultimo messaggio ([buildFinale]).
+     *
+     * Una notifica sua, non la permanente riscritta: se la riscrittura non
+     * arrivasse, resterebbe per sempre l'ultimo stato del viaggio col pulsante di
+     * un servizio che non c'e' piu'. Cosi' la permanente se ne va comunque.
      */
     private fun termina() {
         val finale = buildFinale()
-        stopForeground(STOP_FOREGROUND_DETACH)
-        if (hasNotificationPermission()) NotificationManagerCompat.from(this).notify(NOTIF_ONGOING_ID, finale)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        val notifiche = NotificationManagerCompat.from(this)
+        notifiche.cancel(NOTIF_ONGOING_ID)
+        if (hasNotificationPermission()) notifiche.notify(NOTIF_FINALE_ID, finale)
         chiudi()
     }
 
+    /**
+     * Se questo servizio muore senza passare da [chiudi], nessun suo codice puo'
+     * dirlo: lo dice la sveglia, che ogni giro sposta in avanti ([GuardiaSegui]).
+     */
+    private fun armaGuardia() {
+        getSystemService(AlarmManager::class.java)?.setAndAllowWhileIdle(
+            AlarmManager.ELAPSED_REALTIME_WAKEUP,
+            SystemClock.elapsedRealtime() + SCADENZA_PERMANENTE_MS,
+            sveglia(),
+        )
+    }
+
+    private fun sveglia(): PendingIntent = PendingIntent.getBroadcast(
+        this,
+        0,
+        Intent(this, GuardiaSegui::class.java).putExtra(GuardiaSegui.EXTRA_NOME, titolo()),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+
     private fun chiudi() {
         pollJob?.cancel()
+        getSystemService(AlarmManager::class.java)?.run {
+            cancel(sveglia())
+            cancel(svegliaGiro())
+        }
         releaseWakeLock()
         sorvegliate = emptyList()
         novita = null
@@ -1288,6 +1439,7 @@ class TrainFollowService : Service() {
     }
 
     override fun onDestroy() {
+        unregisterReceiver(svegliaDelGiro)
         releaseWakeLock()
         _followed.value = emptySet()
         _opzioni.value = null
@@ -1298,6 +1450,7 @@ class TrainFollowService : Service() {
     companion object {
         private const val ACTION_STOP = "it.zawardo.treni.FOLLOW_STOP"
         private const val ACTION_AGGIORNA = "it.zawardo.treni.FOLLOW_AGGIORNA"
+        private const val ACTION_GIRO = "it.zawardo.treni.FOLLOW_GIRO"
         private const val EXTRA_TRATTE = "tratte"
 
         /** Letti da MainActivity per aprire direttamente cio' che si sta seguendo. */
@@ -1322,6 +1475,12 @@ class TrainFollowService : Service() {
 
         private const val GRUPPO_SEGUI = "segui_treno"
         private const val NOTIF_ONGOING_ID = 1001
+
+        /** L'ultimo messaggio, a servizio chiuso: vedi `termina`. */
+        private const val NOTIF_FINALE_ID = 1002
+
+        /** Oltre l'attesa piu' lunga fra due giri ([POLL_FAR_MS]) e una lettura lenta. */
+        private const val SCADENZA_PERMANENTE_MS = 15 * 60_000L
 
         /** Quanto una novita' resta in testa alla notifica: vedi `novitaInTesta`. */
         private const val NOVITA_IN_TESTA_MS = 10 * 60_000L
@@ -1358,7 +1517,13 @@ class TrainFollowService : Service() {
          */
         private const val MARGINE_SENZA_RILEVAMENTI = 10L
 
+        /** Quanto si aspetta un arrivo che la fonte non dice: vedi `arrivoMaiRilevato`. */
+        private const val MARGINE_ARRIVO_NON_RILEVATO = 30L
+
         private const val WAKE_LOCK_TAG = "ZawardoTreni:segui-treno"
+
+        /** Quanto prima di un evento la CPU smette di dormire: vedi `aRidosso`. */
+        private const val MINUTI_SVEGLI = 15L
 
         /** Limite di guardia del wake lock: nessuna attesa dura otto ore. */
         private const val MAX_FOLLOW_MS = 8 * 60 * 60 * 1000L
@@ -1424,6 +1589,34 @@ class TrainFollowService : Service() {
         fun stop(context: Context) {
             context.startService(
                 Intent(context, TrainFollowService::class.java).setAction(ACTION_STOP),
+            )
+        }
+
+        /** Il servizio non c'e' piu' e non l'ha detto: vedi [GuardiaSegui]. */
+        fun avvisaInterruzione(context: Context, nome: String) {
+            val notifiche = NotificationManagerCompat.from(context)
+            notifiche.cancel(NOTIF_ONGOING_ID)
+            if (!notifiche.areNotificationsEnabled()) return
+            val testo = "Android ha chiuso il monitoraggio prima della fine: da qui non ricevi " +
+                "piu' avvisi. Riapri l'app per vedere dov'e' il treno."
+            notifiche.notify(
+                NOTIF_FINALE_ID,
+                NotificationCompat.Builder(context, CHANNEL_SEGUI)
+                    .setSmallIcon(R.mipmap.ic_launcher_foreground)
+                    .setContentTitle("$nome · monitoraggio interrotto")
+                    .setContentText(testo)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(testo))
+                    .setGroup(GRUPPO_SEGUI)
+                    .setAutoCancel(true)
+                    .setContentIntent(
+                        PendingIntent.getActivity(
+                            context,
+                            2,
+                            Intent(context, MainActivity::class.java),
+                            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                        ),
+                    )
+                    .build(),
             )
         }
 

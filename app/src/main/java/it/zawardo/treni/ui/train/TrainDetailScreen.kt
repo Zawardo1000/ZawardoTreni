@@ -127,10 +127,13 @@ fun TrainDetailScreen(
                     // "Segui" ha senso solo su un treno che sta ancora circolando
                     // oggi, e di cui qualcuno pubblichi il ritardo: su una corsa
                     // presa dall'orario non ci sarebbe mai niente da notificare.
-                    val followable = state.status != null &&
-                        state.status!!.realtime &&
-                        state.status!!.state != TrainState.ARRIVED &&
-                        date == oggiInItalia()
+                    // Chi lo sta seguendo deve poter smettere anche a treno arrivato.
+                    val followable = state.status != null && (
+                        isFollowing ||
+                            state.status!!.realtime &&
+                            state.status!!.state != TrainState.ARRIVED &&
+                            date == oggiInItalia()
+                        )
                     if (followable) {
                         val status = state.status!!
                         CampanellaSegui(

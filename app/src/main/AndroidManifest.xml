@@ -45,5 +45,8 @@
             android:name=".service.TrainFollowService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+        <receiver
+            android:name=".service.GuardiaSegui"
+            android:exported="false" />
     </application>
 </manifest>
