@@ -299,7 +299,15 @@ class SearchViewModel : ViewModel() {
         _state.update { it.copy(locating = false, error = message) }
     }
 
-    /** Inverti: pensato per il ritorno, quindi riporta anche l'orario ad adesso. */
+    /**
+     * Inverti: scambia le stazioni e basta, **data e ora restano**.
+     *
+     * Prima riportava anche l'orario ad adesso, pensando al ritorno. Ma chi
+     * inverte ha spesso gia' scelto il giorno — il ritorno di domani sera, o
+     * la tratta scritta al contrario — e se lo vedeva cancellato senza averlo
+     * chiesto. Per tornare ad adesso c'e' il pulsante apposta. Deciso con
+     * l'utente il 02/12/2026.
+     */
     fun swap() {
         _state.update {
             it.copy(
@@ -307,7 +315,6 @@ class SearchViewModel : ViewModel() {
                 to = it.from,
                 fromQuery = it.toQuery,
                 toQuery = it.fromQuery,
-                dateTime = adessoInItalia(),
                 suggestions = emptyList(),
                 nearby = emptyList(),
                 activeField = null,
