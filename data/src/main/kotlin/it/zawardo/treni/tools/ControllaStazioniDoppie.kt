@@ -1,5 +1,6 @@
 package it.zawardo.treni.tools
 
+import it.zawardo.treni.data.remote.NetworkModule
 import it.zawardo.treni.domain.model.STAZIONI_TENUTE_DISTINTE
 import it.zawardo.treni.domain.model.codiceStazione
 import it.zawardo.treni.domain.model.nomeStazioneNormalizzato
@@ -117,7 +118,7 @@ private fun codiciNotiAllaRicerca(client: OkHttpClient, json: Json, nome: String
 }
 
 private fun scarica(client: OkHttpClient, url: String): String =
-    client.newCall(Request.Builder().url(url).build()).execute().use { r ->
+    client.newCall(Request.Builder().url(url).header("User-Agent", NetworkModule.USER_AGENT).build()).execute().use { r ->
         if (!r.isSuccessful) error("HTTP ${r.code} per $url")
         r.body?.string() ?: error("corpo vuoto per $url")
     }
