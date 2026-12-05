@@ -77,6 +77,10 @@ private val DOPPI: Map<String, String> = mapOf(
     "S12128" to "S12145", // CAPACI                -> CAPACI                (4 m)
     "S12048" to "S12054", // SPADAFORA             -> SPADAFORA           (629 m)
     "S09215" to "S09042", // ACERRA                -> ACERRA              (730 m)
+    // Trovata il 05/12/2026, quando il test del catalogo ha ripreso a leggerlo:
+    // come Acerra, la nuova e' «Casalnuovo(new)» per RFI, l'unica che Le Frecce
+    // conosca e l'unica con treni sul tabellone (5 partenze contro 0, alle 10:40).
+    "S09216" to "S09043", // CASALNUOVO            -> CASALNUOVO          (965 m)
 )
 
 /**

@@ -1,12 +1,11 @@
 package it.zawardo.treni
 
 import it.zawardo.treni.data.remote.NetworkModule
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
 import it.zawardo.treni.domain.model.STAZIONI_TENUTE_DISTINTE
 import it.zawardo.treni.domain.model.codiceStazione
 import it.zawardo.treni.domain.model.nomeStazioneNormalizzato
 import it.zawardo.treni.domain.model.stessaStazione
+import it.zawardo.treni.tools.catalogoRfi
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -132,8 +131,10 @@ class StazioniDoppieLiveTest {
      */
     @Test
     fun `nessuna stazione del catalogo ha due codici non mappati`() = runBlocking {
-        val catalogo = leggiCatalogo()
-        assumeTrue("catalogo non letto: rete assente", catalogo.size > 500)
+        val letto = catalogoRfi()
+        assumeTrue("catalogo non letto: rete assente", !letto.senzaRete)
+        assertTrue("catalogo RFI letto male: ${letto.diagnosi()}", letto.completo)
+        val catalogo = letto.stazioni
 
         val gruppi = catalogo.entries.groupBy { nomeStazioneNormalizzato(it.value) }.filterValues { it.size > 1 }
         println()
@@ -174,39 +175,4 @@ class StazioniDoppieLiveTest {
             daAggiungere.isEmpty(),
         )
     }
-
-    /**
-     * Il catalogo RFI, regione per regione, letto qui e non dall'API di
-     * produzione: e' un endpoint che l'app non usa, e allargare l'interfaccia
-     * per un test vorrebbe dire allargare anche i quattro finti ViaggiaTreno
-     * che la implementano.
-     */
-    private fun leggiCatalogo(): Map<String, String> {
-        val json = Json { ignoreUnknownKeys = true }
-        val fuori = mutableMapOf<String, String>()
-        for (regione in 0..22) {
-            val corpo = runCatching {
-                java.net.URI("http://www.viaggiatreno.it/infomobilita/resteasy/viaggiatreno/elencoStazioni/$regione")
-                    .toURL().readText()
-            }.getOrNull() ?: continue
-            val righe = runCatching { json.decodeFromString<List<StazioneCatalogo>>(corpo) }
-                .getOrDefault(emptyList())
-            for (r in righe) {
-                val codice = r.codiceStazione?.takeIf { it.startsWith("S") } ?: continue
-                val nome = r.localita?.nomeLungo?.trim()?.takeIf { it.isNotEmpty() } ?: continue
-                fuori.putIfAbsent(codice, nome)
-            }
-        }
-        return fuori
-    }
-
-    @Serializable
-    private data class StazioneCatalogo(
-        val codiceStazione: String? = null,
-        val localita: LocalitaCatalogo? = null,
-    )
-
-    @Serializable
-    private data class LocalitaCatalogo(val nomeLungo: String? = null)
-
 }

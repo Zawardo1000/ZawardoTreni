@@ -44,14 +44,12 @@ fun main() {
         .build()
     val json = Json { ignoreUnknownKeys = true }
 
-    val catalogo = runCatching { catalogoRfi(client, json) }.getOrElse {
-        println("[stazioni] CONTROLLO FALLITO: catalogo RFI non leggibile ($it)")
+    val letto = catalogoRfi(client, json)
+    if (!letto.completo) {
+        println("[stazioni] CONTROLLO FALLITO: ${letto.diagnosi()}")
         return
     }
-    if (catalogo.size < SOGLIA_CATALOGO) {
-        println("[stazioni] CONTROLLO FALLITO: solo ${catalogo.size} stazioni lette, troppe poche")
-        return
-    }
+    val catalogo = letto.stazioni
 
     val gruppi = catalogo.entries
         .groupBy { nomeStazioneNormalizzato(it.value) }
@@ -87,19 +85,68 @@ fun main() {
     println("[stazioni] piano sbagliato chi legge il binario. Vedi CodiciStazione.kt.")
 }
 
-/** Il catalogo RFI, regione per regione: codice -> nome. */
-private fun catalogoRfi(client: OkHttpClient, json: Json): Map<String, String> {
+/**
+ * Il catalogo RFI letto, e le regioni che non hanno risposto, col perche'.
+ *
+ * Il perche' conta quanto le stazioni. Una regione che non risponde puo' essere
+ * la rete che manca o il server che rifiuta, e per chi legge sono due cose
+ * opposte: la prima non dice niente sul catalogo, la seconda e' un guasto. Il
+ * test che lo leggeva per conto suo le scambiava: ViaggiaTreno rispondeva 403 a
+ * ogni regione, almeno dalla release 1.3.13 del 01/11/2026 (vedi [scarica]), e
+ * il test si dichiarava «senza rete» invece di fallire. Il 05/12/2026 nascondeva
+ * cosi' la coppia di Casalnuovo.
+ */
+internal class CatalogoRfi(
+    /** Codice -> nome, come lo scrive RFI. */
+    val stazioni: Map<String, String>,
+    /** Una voce per regione andata male. */
+    val errori: List<Throwable>,
+) {
+    /** Abbastanza stazioni da fidarsi del giro: sotto [SOGLIA_CATALOGO] la lettura e' andata male. */
+    val completo: Boolean get() = stazioni.size >= SOGLIA_CATALOGO
+
+    /**
+     * Vero se non ha risposto nessuno: tutte le regioni fallite senza una
+     * risposta HTTP, per un nome che non si risolve, una connessione rifiutata,
+     * un tempo scaduto. E' l'unico caso in cui un catalogo vuoto non e' un guasto.
+     */
+    val senzaRete: Boolean
+        get() = stazioni.isEmpty() && errori.isNotEmpty() && errori.all {
+            it is java.net.UnknownHostException || it is java.net.SocketException ||
+                it is java.io.InterruptedIOException
+        }
+
+    /** Che cosa e' andato storto, contato: «HTTP 403 su 23 regioni su 23». */
+    fun diagnosi(): String {
+        val cause = errori.groupingBy { it.message?.substringBefore(" per ") ?: it.javaClass.simpleName }
+            .eachCount()
+            .entries.joinToString("; ") { (causa, quante) -> "$causa su $quante regioni su ${ULTIMA_REGIONE + 1}" }
+        return "${stazioni.size} stazioni lette, ne servono almeno $SOGLIA_CATALOGO" +
+            if (cause.isEmpty()) "" else " ($cause)"
+    }
+}
+
+/** Il catalogo RFI, regione per regione. Lo usa anche `StazioniDoppieLiveTest`: una lettura sola. */
+internal fun catalogoRfi(
+    client: OkHttpClient = OkHttpClient.Builder().callTimeout(60, TimeUnit.SECONDS).build(),
+    json: Json = Json { ignoreUnknownKeys = true },
+): CatalogoRfi {
     val fuori = LinkedHashMap<String, String>()
+    val errori = mutableListOf<Throwable>()
     for (regione in 0..ULTIMA_REGIONE) {
-        val corpo = runCatching { scarica(client, "$CATALOGO$regione") }.getOrNull() ?: continue
-        val righe = runCatching { json.decodeFromString<List<StazioneRfi>>(corpo) }.getOrNull().orEmpty()
+        val corpo = runCatching { scarica(client, "$CATALOGO$regione") }
+            .onFailure { errori += it }
+            .getOrNull() ?: continue
+        val righe = runCatching { json.decodeFromString<List<StazioneRfi>>(corpo) }
+            .onFailure { errori += IllegalStateException("JSON illeggibile (${it.message?.take(80)})") }
+            .getOrNull().orEmpty()
         for (r in righe) {
             val codice = r.codiceStazione?.takeIf { it.startsWith("S") } ?: continue
             val nome = r.localita?.nomeLungo?.trim()?.takeIf { it.isNotEmpty() } ?: continue
             fuori.putIfAbsent(codice, nome)
         }
     }
-    return fuori
+    return CatalogoRfi(fuori, errori)
 }
 
 /**
@@ -117,6 +164,11 @@ private fun codiciNotiAllaRicerca(client: OkHttpClient, json: Json, nome: String
         .toSet()
 }
 
+/**
+ * Una GET con lo User-Agent dell'app. Senza, ViaggiaTreno risponde 403: chi la
+ * protegge respinge gli User-Agent da strumento (`Java/17…`, `okhttp/…`, `curl/…`),
+ * non l'assenza dell'intestazione. Misurato il 05/12/2026.
+ */
 private fun scarica(client: OkHttpClient, url: String): String =
     client.newCall(Request.Builder().url(url).header("User-Agent", NetworkModule.USER_AGENT).build()).execute().use { r ->
         if (!r.isSuccessful) error("HTTP ${r.code} per $url")
@@ -144,4 +196,4 @@ private const val RICERCA =
 private const val ULTIMA_REGIONE = 22
 
 /** Sotto questa soglia la lettura e' andata male, e tacere sarebbe peggio che dirlo. */
-private const val SOGLIA_CATALOGO = 2000
+internal const val SOGLIA_CATALOGO = 2000
