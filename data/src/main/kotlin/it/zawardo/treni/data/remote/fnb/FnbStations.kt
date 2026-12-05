@@ -65,7 +65,7 @@ internal object FnbStations {
     private fun S(id: Int, nome: String, lat: Double, lon: Double) = Stazione(id, nome, lat, lon)
 
     /**
-     * Le 25 fermate servite dal tabellone, nei nomi che usa il portale.
+     * Le 26 fermate servite dal tabellone, nei nomi che usa il portale.
      *
      * I nomi sono i suoi, non quelli di OpenStreetMap, perche' sono quelli che
      * ricompaiono nelle destinazioni delle corse: usarne altri farebbe sembrare
@@ -90,6 +90,12 @@ internal object FnbStations {
         S(1165, "Corato Centrale", 41.156730, 16.417687),
         S(1169, "Andria Sud", 41.224696, 16.314563),
         S(1170, "Andria Centrale", 41.232326, 16.301486),
+        // Solo dei bus sostitutivi fra Andria e Barletta, dall'orario del
+        // 13/12/2026: il portale la elenca dal 05/12. La fermata e' «Viale Orazio
+        // ang. Via Sallustio» (verso Barletta) o «ang. Via Tacito» (verso Bari),
+        // per l'elenco delle fermate sostitutive: le coordinate sono l'incrocio in
+        // OpenStreetMap (nodo 3957213101). Il portale la mette 416 m piu' in la'.
+        S(1171, "Andria Nord", 41.240086, 16.294945),
         S(1175, "Barletta Scalo", 41.308393, 16.288997),
         S(1180, "Barletta Centrale", 41.314791, 16.278154),
         S(1190, "Tesoro", 41.129755, 16.802186),
