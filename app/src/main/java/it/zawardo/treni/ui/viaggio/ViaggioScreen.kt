@@ -141,7 +141,8 @@ fun ViaggioScreen(
     /** La tratta su cui aprire: il chip toccato, o la prima. */
     focus: Int = 0,
     onBack: () -> Unit,
-    onOpenStation: (String, String) -> Unit = { _, _ -> },
+    /** Codice, nome e quando il treno ci passa: vedi `FermataRiga`. */
+    onOpenStation: (String, String, LocalDateTime?) -> Unit = { _, _, _ -> },
 ) {
     /*
      * Senza tratte non si disegna il viaggio, ma nemmeno si lascia una schermata

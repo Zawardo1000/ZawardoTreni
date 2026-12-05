@@ -67,7 +67,8 @@ fun TrainDetailScreen(
     origineCorsa: String? = null,
     alightingName: String? = null,
     onBack: () -> Unit,
-    onOpenStation: (String, String) -> Unit = { _, _ -> },
+    /** Codice, nome e quando il treno ci passa: vedi [FermataRiga]. */
+    onOpenStation: (String, String, LocalDateTime?) -> Unit = { _, _, _ -> },
 ) {
     val vm: TrainDetailViewModel = viewModel(
         factory = viewModelFactory { initializer {

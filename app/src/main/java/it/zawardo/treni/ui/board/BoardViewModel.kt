@@ -3,8 +3,12 @@ package it.zawardo.treni.ui.board
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import it.zawardo.treni.ServiceLocator
+import it.zawardo.treni.domain.model.adessoInItalia
+import it.zawardo.treni.ui.common.reteFuoriRfi
 import it.zawardo.treni.domain.model.istanteInItalia
+import it.zawardo.treni.domain.model.oggiInItalia
 import it.zawardo.treni.domain.model.oraInItalia
+import it.zawardo.treni.domain.model.riportaNelGiorno
 import it.zawardo.treni.domain.model.BoardEntry
 import it.zawardo.treni.domain.model.DataSource
 import it.zawardo.treni.domain.model.Imprese
@@ -41,8 +45,13 @@ import it.zawardo.treni.data.mapper.ROME
 import it.zawardo.treni.domain.model.TrainStatus
 import it.zawardo.treni.domain.model.stillCatchable
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.ensureActive
 import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.LocalTime
 import java.time.ZonedDateTime
+import java.time.temporal.ChronoUnit
 
 enum class BoardMode { DEPARTURES, ARRIVALS }
 
@@ -78,7 +87,79 @@ data class BoardUiState(
      * corsa: intanto la pillola mostra quello del tabellone, con la rotella.
      */
     val binariInArrivo: Set<String> = emptySet(),
+    /**
+     * Da quando il tabellone conta, se non e' adesso: data e ora italiane.
+     *
+     * Arriva toccando una fermata di una corsa ([BoardViewModel.preselect]) e
+     * resta cambiando stazione o fra partenze e arrivi, come nella ricerca
+     * restano data e ora. Si torna ad adesso col pulsante apposta, o da se'
+     * quando quell'ora e' passata.
+     */
+    val dalle: LocalDateTime? = null,
+    /**
+     * Le reti che qui avrebbero dei treni ma un tabellone solo di adesso, e che
+     * quindi su [dalle] non si chiedono: vanno nominate, o sembrerebbe che in
+     * quelle ore non passino.
+     */
+    val soloAdesso: List<String> = emptyList(),
+    /**
+     * Il giorno di ogni riga ([chiaveRiga]), per l'intestazione che separa i
+     * giorni quando l'elenco scavalca la mezzanotte. Vedi [Riga.quando].
+     */
+    val giorni: Map<String, LocalDate> = emptyMap(),
 )
+
+/**
+ * Una riga di tabellone col momento in cui passa, **giorno compreso**.
+ *
+ * La riga dice solo l'ora, e finche' si filtrava e si ordinava con quella il
+ * giorno andava indovinato: uno scarto oltre le dodici ore era «la mezzanotte in
+ * mezzo». Regge per le finestre di un'ora e mezza di ViaggiaTreno, non per un
+ * orario di giornata intera: il 05/12/2026 alle 22 il tabellone ARST di Nuoro
+ * dava l'AT628 delle 08:10 di sabato come il treno di domenica mattina — e la
+ * domenica a Nuoro non ne passa nessuno — mentre alle 6 del mattino quello delle
+ * 18:45 risultava gia' partito. Col giorno scritto, il dubbio non c'e' piu'.
+ */
+internal class Riga(val entry: BoardEntry, val quando: LocalDateTime) {
+    /** Tabella piu' ritardo: dice se il treno si prende ancora, e in che ordine viene. */
+    val reale: LocalDateTime get() = quando.plusMinutes(entry.delayMinutes.toLong())
+}
+
+/**
+ * Quando la corsa passa di qui, secondo la tabella.
+ *
+ * Il giorno, se la fonte lo sa, e' [giornoCerto]: un orario di giornata intera
+ * (ARST, EAV fuori dal monitor) risponde per il giorno chiesto, e tutte le sue
+ * righe sono di quel giorno — negli orari imbarcati nessuna corsa passa dopo la
+ * mezzanotte, misurato il 05/12/2026. Altrimenti si legge dalla finestra: vedi
+ * [giornoDa]. Una riga senza ora resta alla finestra, cioe' si mostra.
+ */
+internal fun BoardEntry.quandoDa(at: LocalDateTime, giornoCerto: LocalDate? = null): LocalDateTime {
+    val ora = scheduledTime?.let { runCatching { LocalTime.parse(it) }.getOrNull() } ?: return at
+    return (giornoCerto ?: giornoDa(at)).atTime(ora)
+}
+
+/**
+ * Il giorno in cui la corsa passa di qui, letto dalla finestra che l'ha portata.
+ *
+ * La riga dice solo l'ora, e l'unica data certa e' quella della finestra [at]:
+ * ogni chiamata copre un'ora e mezza attorno a un istante noto, quindi la corsa
+ * sta a meno di mezza giornata da li', e il giorno si legge senza ambiguita'. Non
+ * dal giorno della corsa ([TrainRef.departureDateMillis]): e' quello in cui parte
+ * dall'origine, e un treno partito alle 23:50 passa di qui il giorno dopo.
+ *
+ * Conta l'orario di tabella, cioe' quello scritto a sinistra della riga:
+ * l'intestazione dice di che giorno sono le ore che si leggono. Col ritardo, un
+ * treno delle 23:50 a +20 sarebbe finito sotto «domenica» mostrando «23:50».
+ * Ci finisce comunque se lo precede un treno di domenica, perche' le righe vanno
+ * in ordine di partenza reale ([Riga.reale]): li' l'ordine vale piu' del titolo.
+ */
+internal fun BoardEntry.giornoDa(at: LocalDateTime): LocalDate {
+    val ora = scheduledTime?.let { runCatching { LocalTime.parse(it) }.getOrNull() }
+        ?: return at.toLocalDate()
+    val scarto = riportaNelGiorno(ChronoUnit.MINUTES.between(at.toLocalTime(), ora).toInt())
+    return at.plusMinutes(scarto.toLong()).toLocalDate()
+}
 
 /**
  * Come si riconosce una riga di tabellone. Il numero da solo non basta, perche'
@@ -146,6 +227,15 @@ class BoardViewModel : ViewModel() {
     /** Il caricamento in corso: ne vive uno solo per volta. Vedi [load]. */
     private var caricamento: Job? = null
 
+    /**
+     * Il blocco successivo in corso, che [load] ferma come ferma [caricamento]:
+     * anche lui sposta [nextFrom], e aggiunge righe alla lista.
+     */
+    private var altri: Job? = null
+
+    /** L'ultima apertura da fuori, stazione e passaggio: vedi [preselect]. */
+    private var ultimaRichiesta: Pair<String?, LocalDateTime?>? = null
+
     /** Numeri gia' chiesti a Trenord cercando i soppressi: si chiedono una volta sola. */
     private val chieste = mutableSetOf<String>()
 
@@ -181,13 +271,84 @@ class BoardViewModel : ViewModel() {
 
     /**
      * Apre il tabellone su una stazione decisa da fuori, oggi arrivando da una
-     * fermata toccata nel dettaglio corsa. Si ignora se e' gia' quella mostrata,
-     * altrimenti ogni ricomposizione ricaricherebbe.
+     * fermata toccata nel dettaglio corsa o nella pagina di un viaggio.
+     *
+     * [passaggio] e' quando il treno passa di li', e il tabellone si apre su
+     * quell'ora invece che su adesso. Segnalato il 05/12/2026: alle 22, cercando
+     * un viaggio per domani alle 6 e toccando la stazione del cambio, si vedevano
+     * i treni di stasera, e scorrendo non si arrivava a domani mattina. Si parte
+     * un quarto d'ora prima del passaggio ([ANTICIPO_MINUTI]), per vedere anche
+     * le alternative appena prima; e se quell'ora e' vicina ([VICINO_MINUTI]) si
+     * resta su adesso, che la copre gia' e ha in piu' i tabelloni dal vivo.
+     *
+     * La stessa richiesta due volte si ignora, o ogni ricomposizione
+     * ricaricherebbe e rimetterebbe l'ora dopo un «Torna ad adesso». Una stazione
+     * gia' mostrata invece no, se cambia l'ora: all'avvio il tabellone apre da se'
+     * la partenza scelta nella ricerca, che spesso e' proprio la fermata toccata.
      */
-    fun preselect(station: Station) {
-        if (_state.value.station?.rfiCode == station.rfiCode) return
+    fun preselect(station: Station, passaggio: LocalDateTime? = null) {
+        val richiesta = station.rfiCode to passaggio
+        if (richiesta == ultimaRichiesta) return
+        ultimaRichiesta = richiesta
+        val dalle = passaggio
+            ?.minusMinutes(ANTICIPO_MINUTI)
+            ?.truncatedTo(ChronoUnit.MINUTES)
+            ?.takeIf { it.isAfter(adessoInItalia().plusMinutes(VICINO_MINUTI)) }
+        val s = _state.value
+        if (s.station?.rfiCode == station.rfiCode && s.dalle == dalle) return
+        _state.update { it.copy(dalle = dalle) }
         select(station)
     }
+
+    /** Lascia l'ora scelta e torna ai treni di adesso. */
+    fun tornaAdesso() {
+        if (_state.value.dalle == null) return
+        _state.update { it.copy(dalle = null, soloAdesso = emptyList()) }
+        load()
+    }
+
+    /**
+     * L'ora da cui contare, o null per adesso. Un'ora ormai passata torna
+     * adesso: chi lascia il tabellone aperto e poi aggiorna vuole i treni di ora,
+     * non quelli gia' partiti.
+     */
+    private fun dalleValido(): LocalDateTime? {
+        val dalle = _state.value.dalle ?: return null
+        if (dalle.isAfter(adessoInItalia())) return dalle
+        _state.update { it.copy(dalle = null, soloAdesso = emptyList()) }
+        return null
+    }
+
+    /** L'ora che fa da «adesso» per ordinare e filtrare: [dalle], se c'e'. */
+    private fun riferimento(dalle: LocalDateTime?): LocalTime = dalle?.toLocalTime() ?: oraInItalia()
+
+    /**
+     * Le righe da mostrare. Su adesso quelle che si fanno ancora in tempo a
+     * prendere, con la regola di [stillCatchable]; su un'altra ora quelle da
+     * quell'ora in poi, e basta: il «non ancora partito dall'origine», che su
+     * adesso salva un treno in ritardo, su un giorno futuro vale per tutte le
+     * righe, e le terrebbe anche prima dell'ora scritta in testa.
+     *
+     * Si confronta il momento intero, giorno compreso ([Riga.reale]), non l'ora
+     * sola come fa [stillCatchable]: vedi [Riga].
+     */
+    private fun List<Riga>.daMostrare(dalle: LocalDateTime?): List<Riga> {
+        val da = dalle ?: adessoInItalia()
+        return filter {
+            (dalle == null && it.entry.state == TrainState.NOT_DEPARTED) ||
+                ChronoUnit.MINUTES.between(da, it.reale) >= 0
+        }
+    }
+
+    /**
+     * Le reti che qui risponderebbero, ma solo per adesso: su un'altra ora non si
+     * chiedono ([fetch]) e si nominano ([BoardUiState.soloAdesso]).
+     */
+    private fun soloAdessoQui(code: String): List<String> = listOfNotNull(
+        DataSource.ITALO.label.takeIf { DataSource.ITALO in sources && italo.covers(code) },
+        DataSource.FNB.label.takeIf { DataSource.FNB in sources && fnb.covers(code) },
+        DataSource.SVIZZERA.label.takeIf { DataSource.SVIZZERA in sources && svizzera.covers(code) },
+    )
 
     fun onQueryChange(text: String) {
         _state.update { it.copy(query = text, suggestionsOpen = true, nearby = emptyList()) }
@@ -295,8 +456,10 @@ class BoardViewModel : ViewModel() {
          * e l'orario Trenord, che sono di questa lettura, non della schermata.
          */
         caricamento?.cancel()
+        altri?.cancel()
 
-        nextFrom = istanteInItalia()
+        val dalle = dalleValido()
+        nextFrom = dalle?.atZone(ROME) ?: istanteInItalia()
         verificate.clear()
         chieste.clear()
         val arriviQui = _state.value.mode == BoardMode.ARRIVALS
@@ -327,7 +490,15 @@ class BoardViewModel : ViewModel() {
                 null
             }
             _state.update {
-                it.copy(loading = true, message = null, noMore = false, generazione = it.generazione + 1)
+                it.copy(
+                    loading = true,
+                    // Il blocco successivo fermato qui sopra non lo rimette a posto da se'.
+                    loadingMore = false,
+                    message = null,
+                    noMore = false,
+                    generazione = it.generazione + 1,
+                    soloAdesso = if (dalle == null) emptyList() else soloAdessoQui(code),
+                )
             }
 
             /*
@@ -336,21 +507,32 @@ class BoardViewModel : ViewModel() {
              * una lista vuota bloccherebbe anche lo scorrimento infinito, che
              * senza righe non ha nulla su cui scattare.
              */
-            var grezzi = fetch(code, nextFrom)
-            var entries = grezzi.stillCatchable()
+            var grezzi = fetch(code, nextFrom, dalle)
+            var righe = grezzi.daMostrare(dalle)
             var tentativi = 0
-            while (entries.isEmpty() && grezzi.isNotEmpty() && tentativi < EXTRA_WINDOWS) {
+            while (righe.isEmpty() && grezzi.isNotEmpty() && tentativi < EXTRA_WINDOWS) {
                 tentativi++
                 nextFrom = nextFrom.plusMinutes(WINDOW_MINUTES)
-                grezzi = fetch(code, nextFrom)
-                entries = grezzi.stillCatchable()
+                grezzi = fetch(code, nextFrom, dalle)
+                righe = grezzi.daMostrare(dalle)
             }
+            // Le fonti si mangiano l'annullamento nei loro runCatching: un giro
+            // fermato a meta' arriverebbe fin qui con le righe di prima.
+            ensureActive()
+            val entries = righe.map { it.entry }
 
-            val avanzato = grezzi.isNotEmpty()
+            /*
+             * Se si e' andati avanti, la prima finestra aveva corse: tutte gia'
+             * passate. Conta anche se l'ultima e' vuota — la notte dopo l'ultimo
+             * treno, la domenica di una linea feriale — o si direbbe «nessun treno
+             * tracciato» a una stazione dove i treni oggi ci sono stati.
+             */
+            val avanzato = grezzi.isNotEmpty() || tentativi > 0
             _state.update {
                 it.copy(
                     loading = false,
                     entries = entries,
+                    giorni = righe.associate { r -> key(r.entry) to r.quando.toLocalDate() },
                     loadedOnce = true,
                     /*
                      * Vuoto puo' voler dire tre cose diverse e l'utente ha
@@ -360,6 +542,11 @@ class BoardViewModel : ViewModel() {
                      */
                     message = when {
                         entries.isNotEmpty() -> null
+                        // «Per oggi» su un'altra ora non sarebbe vero: si dice da quando.
+                        avanzato && dalle != null ->
+                            (if (_state.value.mode == BoardMode.ARRIVALS) "Qui non arriva nulla"
+                            else "Da qui non parte nulla") +
+                                " nelle ore dopo le " + dalle.toLocalTime() + "."
                         avanzato ->
                             (if (_state.value.mode == BoardMode.ARRIVALS) "Qui non arriva piu' nulla per oggi."
                             else "Da qui non parte piu' nulla per oggi.") +
@@ -386,25 +573,37 @@ class BoardViewModel : ViewModel() {
      * Le finestre si sovrappongono di qualche minuto, quindi i doppioni vanno
      * tolti: senza, lo stesso treno comparirebbe due volte a cavallo fra un
      * blocco e l'altro.
+     *
+     * **Una finestra vuota non e' la fine.** Lo era, e la notte bastava a
+     * chiudere l'elenco: a Monza, scorrendo dalle 22, ci si fermava alle 00:32
+     * con «Fine dell'elenco», e il primo treno del mattino non arrivava mai
+     * (riprodotto il 05/12/2026). Si va avanti finche' non torna qualcosa, fino
+     * a [NOTTE_MINUTI]: oltre, la stazione e' davvero senza treni.
      */
     fun loadMore() {
         val s = _state.value
         val code = s.station?.rfiCode ?: return
         if (s.loading || s.loadingMore || s.noMore || !s.loadedOnce) return
 
-        viewModelScope.launch {
+        altri = viewModelScope.launch {
             _state.update { it.copy(loadingMore = true) }
-            nextFrom = nextFrom.plusMinutes(WINDOW_MINUTES)
-            val more = fetch(code, nextFrom).stillCatchable()
-
-            val seen = _state.value.entries.map { key(it) }.toSet()
-            val fresh = more.filter { key(it) !in seen }
+            val dalle = _state.value.dalle
+            val seen = _state.value.entries.mapTo(mutableSetOf()) { key(it) }
+            var fresh: List<Riga>
+            var saltati = 0L
+            do {
+                nextFrom = nextFrom.plusMinutes(WINDOW_MINUTES)
+                saltati += WINDOW_MINUTES
+                fresh = fetch(code, nextFrom, dalle).daMostrare(dalle).filter { key(it.entry) !in seen }
+                // Come in [load]: un giro fermato non deve aggiungere niente.
+                ensureActive()
+            } while (fresh.isEmpty() && saltati < NOTTE_MINUTI)
 
             _state.update {
                 it.copy(
                     loadingMore = false,
-                    entries = it.entries + fresh,
-                    // Due finestre di fila senza nulla di nuovo: la giornata e' finita.
+                    entries = it.entries + fresh.map { r -> r.entry },
+                    giorni = it.giorni + fresh.associate { r -> key(r.entry) to r.quando.toLocalDate() },
                     noMore = fresh.isEmpty(),
                 )
             }
@@ -425,8 +624,15 @@ class BoardViewModel : ViewModel() {
      * territorio non tocca la rete: a Roma Termini le tre aggiunte costano zero
      * chiamate.
      */
-    private suspend fun fetch(code: String, at: ZonedDateTime): List<BoardEntry> = coroutineScope {
+    private suspend fun fetch(code: String, at: ZonedDateTime, dalle: LocalDateTime?): List<Riga> = coroutineScope {
         val arrivi = _state.value.mode == BoardMode.ARRIVALS
+        /*
+         * Italo, Ferrotramviaria e le svizzere hanno un tabellone di adesso e
+         * basta: su un'altra ora le loro righe sarebbero di adesso spacciate per
+         * quell'ora, e su un altro giorno quelle di stasera date per domani.
+         * Restano fuori, e la schermata lo dice ([soloAdessoQui]).
+         */
+        val soloAdesso = dalle == null
 
         /*
          * Sulle reti che non sono RFI non si chiede a ViaggiaTreno.
@@ -443,8 +649,17 @@ class BoardViewModel : ViewModel() {
          * rete spegnerebbe ViaggiaTreno proprio dove ha qualcosa da dire — a
          * Chiasso quattordici corse verso l'Italia.
          */
-        val fuoriRete = fnb.covers(code) || svizzera.soloSvizzera(code) || eav.covers(code) ||
-            arst.covers(code)
+        /*
+         * E basta il prefisso, senza il registro ([reteFuoriRfi]). Una fermata
+         * nuova di una di quelle reti, che il registro ancora non ha, arriva lo
+         * stesso da dentro una corsa: Andria Nord (`FNB1171`), dal 13/12/2026 sui
+         * bus fra Andria e Barletta, toccata nel percorso si sarebbe aperta come
+         * stazione RFI, chiedendo a ViaggiaTreno. I codici veri di RFI e di
+         * Trenord sono `S` e cinque cifre (Le Frecce, il catalogo RFI e `CodiciTrenord`,
+         * controllati il 05/12/2026): con quei prefissi c'e' solo cio' che l'app inventa.
+         */
+        val fuoriRete = reteFuoriRfi(code) != null ||
+            fnb.covers(code) || svizzera.soloSvizzera(code) || eav.covers(code) || arst.covers(code)
 
         val rfi = async {
             if (DataSource.TRENITALIA !in sources || fuoriRete) emptyList()
@@ -459,7 +674,7 @@ class BoardViewModel : ViewModel() {
          * servono, [ItaloRepository.covers] dice di no e non si chiede niente.
          */
         val ntv = async {
-            if (DataSource.ITALO in sources && italo.covers(code)) {
+            if (soloAdesso && DataSource.ITALO in sources && italo.covers(code)) {
                 runCatching { italo.board(code, arrivi) }.getOrDefault(emptyList())
             } else {
                 emptyList()
@@ -471,11 +686,11 @@ class BoardViewModel : ViewModel() {
          *
          * Bitonto, Terlizzi, Ruvo, Corato e Andria sulla rete nazionale non
          * hanno stazione: quei treni non stanno in nessuna delle altre
-         * sorgenti. Fuori dalle sue 25 fermate [FnbRepository.covers] dice di no
+         * sorgenti. Fuori dalle sue 26 fermate [FnbRepository.covers] dice di no
          * e non si chiede niente.
          */
         val nordBarese = async {
-            if (DataSource.FNB in sources && fnb.covers(code)) {
+            if (soloAdesso && DataSource.FNB in sources && fnb.covers(code)) {
                 runCatching { fnb.board(code, arrivi) }.getOrDefault(emptyList())
             } else {
                 emptyList()
@@ -489,7 +704,7 @@ class BoardViewModel : ViewModel() {
          * di quel tabellone no. Vedi [SvizzeraRepository].
          */
         val vigezzina = async {
-            if (DataSource.SVIZZERA in sources && svizzera.covers(code)) {
+            if (soloAdesso && DataSource.SVIZZERA in sources && svizzera.covers(code)) {
                 runCatching { svizzera.board(code, arrivi) }.getOrDefault(emptyList())
             } else {
                 emptyList()
@@ -511,10 +726,9 @@ class BoardViewModel : ViewModel() {
          */
         val vesuviana = async {
             if (DataSource.EAV in sources && eav.covers(code)) {
-                runCatching { eav.board(code, arrivi, at.toLocalDate()) }
-                    .getOrDefault(emptyList())
+                runCatching { eav.tabellone(code, arrivi, at.toLocalDate()) }.getOrNull()
             } else {
-                emptyList()
+                null
             }
         }
 
@@ -538,13 +752,24 @@ class BoardViewModel : ViewModel() {
             }
         }
 
-        val ora = oraInItalia()
+        /*
+         * Il giorno di ogni riga: vedi [Riga]. Le finestre — ViaggiaTreno, Italo,
+         * Ferrotramviaria, le svizzere, il monitor EAV — danno corse vicine all'ora
+         * chiesta, e il giorno si legge da li'. Gli orari di giornata intera — ARST
+         * sempre, EAV quando il monitor tace o il giorno non e' oggi — rispondono
+         * per il giorno chiesto, e quello e' il giorno di tutte le loro righe.
+         */
+        val finestra = at.toLocalDateTime()
+        val eavRisposta = vesuviana.await()
+        val dallaFinestra = rfi.await() + ntv.await() + nordBarese.await() + vigezzina.await() +
+            eavRisposta?.takeUnless { it.dallOrario }?.righe.orEmpty()
+        val dallOrario = sardegna.await() + eavRisposta?.takeIf { it.dallOrario }?.righe.orEmpty()
         (
-            rfi.await() + ntv.await() + nordBarese.await() + vigezzina.await() +
-                vesuviana.await() + sardegna.await()
+            dallaFinestra.map { Riga(it, it.quandoDa(finestra)) } +
+                dallOrario.map { Riga(it, it.quandoDa(finestra, giornoCerto = finestra.toLocalDate())) }
             )
-            .distinctBy { key(it) }
-            .sortedBy { it.minutesFrom(ora) }
+            .distinctBy { key(it.entry) }
+            .sortedBy { it.reale }
     }
 
 
@@ -569,6 +794,13 @@ class BoardViewModel : ViewModel() {
      */
     private fun recuperaSoppresse(code: String) {
         if (DataSource.TRENORD !in sources) return
+        /*
+         * L'orario di stazione di Trenord e' quello di oggi, e di oggi e' lo stato
+         * che si chiede ai sospetti. Su un tabellone di un altro giorno direbbe
+         * soppresso domani un treno che e' saltato stamattina.
+         */
+        val dalle = _state.value.dalle
+        if (dalle != null && dalle.toLocalDate() != oggiInItalia()) return
         viewModelScope.launch {
             val arrivi = _state.value.mode == BoardMode.ARRIVALS
             // Lo stesso orario che dice a chi chiedere i binari: vedi [orarioTrenord].
@@ -576,7 +808,7 @@ class BoardViewModel : ViewModel() {
                 ?: runCatching { trenord.timetable(code, arrivi) }.getOrDefault(emptyList())
             if (orario.isEmpty()) return@launch
 
-            val ora = oraInItalia()
+            val ora = riferimento(dalle)
             val mostrate = _state.value.entries
             /*
              * Solo dentro la fascia gia' in elenco. Oltre, il tabellone non
@@ -591,9 +823,16 @@ class BoardViewModel : ViewModel() {
             val finestra = mostrate.maxOfOrNull { it.minutesFrom(ora) } ?: WINDOW_MINUTES.toInt()
             val gia = mostrate.mapTo(mutableSetOf()) { it.trainRef.number }
 
+            /*
+             * E solo fino a mezzanotte, per lo stesso motivo: ora che lo scorrimento
+             * scavalca la notte ([loadMore]), la fascia mostrata arriva a domani
+             * mattina, e le corse di quelle ore nell'orario di oggi sono quelle gia'
+             * fatte stamattina.
+             */
+            val minutoDiOra = ora.toSecondOfDay() / 60
             val sospette = orario
                 .filter { it.trainRef.number !in gia && it.trainRef.number !in chieste }
-                .filter { it.minutesFrom(ora) in 0..finestra }
+                .filter { val m = it.minutesFrom(ora); m in 0..finestra && minutoDiOra + m < MINUTI_GIORNO }
                 .take(MAX_SOSPETTE)
             if (sospette.isEmpty()) return@launch
             chieste += sospette.map { it.trainRef.number }
@@ -638,9 +877,15 @@ class BoardViewModel : ViewModel() {
             _state.update { s ->
                 val chiavi = s.entries.mapTo(mutableSetOf()) { key(it) }
                 val nuove = soppresse.filter { key(it) !in chiavi }
+                // Sono di oggi per costruzione: prima di mezzanotte, vedi sopra.
+                val giorni = s.giorni + nuove.associate { key(it) to (dalle?.toLocalDate() ?: oggiInItalia()) }
+                // In ordine col giorno di ogni riga, come in [fetch]: con l'ora sola,
+                // le righe a piu' di dodici ore da adesso finirebbero in cima.
+                val da = dalle ?: adessoInItalia()
                 if (nuove.isEmpty()) s
                 else s.copy(
-                    entries = (s.entries + nuove).sortedBy { it.minutesFrom(ora) },
+                    entries = (s.entries + nuove).sortedBy { e -> Riga(e, e.quandoDa(da, giorni[key(e)])).reale },
+                    giorni = giorni,
                     // Il messaggio spiegava un elenco vuoto che adesso non lo e' piu'.
                     message = if (s.entries.isEmpty()) null else s.message,
                 )
@@ -678,6 +923,11 @@ class BoardViewModel : ViewModel() {
         // Le corse Italo non stanno su ViaggiaTreno: chiederle sarebbe una
         // chiamata che fallisce sempre, e la destinazione l'hanno gia' detta loro.
         if (entry.trainRef.originCode.isBlank()) return
+        // Una corsa che parte da domani in poi un andamento non ce l'ha ancora:
+        // ViaggiaTreno risponde 204, e ogni riga di un tabellone di domani
+        // costerebbe una chiamata a vuoto.
+        val giorno = Instant.ofEpochMilli(entry.trainRef.departureDateMillis).atZone(ROME).toLocalDate()
+        if (giorno.isAfter(oggiInItalia())) return
         val chiave = key(entry)
         if (chiave in verificate) return
         verificate += chiave
@@ -760,6 +1010,26 @@ class BoardViewModel : ViewModel() {
 
         /** Quante finestre saltare quando sono tutte di corse gia' andate. */
         const val EXTRA_WINDOWS = 2
+
+        /**
+         * Il vuoto piu' lungo che lo scorrimento attraversa prima di dire «Fine
+         * dell'elenco»: la notte di una stazione piccola, dall'ultimo treno della
+         * sera al primo del mattino. Sono al piu' sei finestre, una chiamata
+         * ciascuna, e solo a chi scorre fin li'.
+         */
+        const val NOTTE_MINUTI = 8 * 60L
+
+        /** Il tabellone aperto da una corsa parte un quarto d'ora prima del passaggio. */
+        const val ANTICIPO_MINUTI = 15L
+
+        /**
+         * Sotto questo scarto da adesso il tabellone resta su adesso: la sua prima
+         * finestra copre gia' quell'ora, e ha in piu' i tabelloni che sanno solo
+         * il presente.
+         */
+        const val VICINO_MINUTI = 30L
+
+        const val MINUTI_GIORNO = 24 * 60
 
         /**
          * Quanti sospetti interrogare per volta.

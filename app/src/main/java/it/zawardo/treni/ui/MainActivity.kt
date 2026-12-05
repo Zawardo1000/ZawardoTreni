@@ -80,11 +80,18 @@ object AboutRoute
  * E' una rotta a se' e non la scheda "Stazione": cosi' finisce nello stack e il
  * tasto indietro riporta alla corsa da cui si era partiti, invece di cambiare
  * scheda sotto le dita.
+ *
+ * [passaggioEpochSec] e' quando il treno passa da quella fermata, data e ora
+ * italiane portate come secondi UTC, come [ResultsRoute.whenEpochSec]. Senza, il
+ * tabellone si apriva sempre su adesso: alle 22, toccando la stazione del cambio
+ * di un viaggio per domani mattina, mostrava i treni di stasera (segnalato il
+ * 05/12/2026). Vedi `BoardViewModel.preselect`.
  */
 @Serializable
 data class StationBoardRoute(
     val rfiCode: String,
     val name: String,
+    val passaggioEpochSec: Long? = null,
 )
 
 /**
@@ -366,6 +373,9 @@ private fun TreniApp(
                 BoardScreen(
                     initialRfi = r.rfiCode,
                     initialName = r.name,
+                    initialPassaggio = r.passaggioEpochSec?.let {
+                        LocalDateTime.ofEpochSecond(it, 0, ZoneOffset.UTC)
+                    },
                     onBack = { nav.popBackStack() },
                     onOpenTrain = { nav.navigate(it) },
                 )
@@ -400,7 +410,7 @@ private fun TreniApp(
                     tratte = tratteDaJson(r.tratteJson),
                     focus = r.focus,
                     onBack = { nav.popBackStack() },
-                    onOpenStation = { rfi, name -> nav.navigate(StationBoardRoute(rfi, name)) },
+                    onOpenStation = { rfi, name, quando -> nav.navigate(tabelloneDi(rfi, name, quando)) },
                 )
             }
 
@@ -420,7 +430,7 @@ private fun TreniApp(
                     origineCorsa = r.origineCorsa,
                     alightingName = r.alightingName,
                     onBack = { nav.popBackStack() },
-                    onOpenStation = { rfi, name -> nav.navigate(StationBoardRoute(rfi, name)) },
+                    onOpenStation = { rfi, name, quando -> nav.navigate(tabelloneDi(rfi, name, quando)) },
                 )
             }
         }
@@ -474,6 +484,10 @@ private fun AvvisoAggiornamentoOrari() {
         }
     }
 }
+
+/** Il tabellone di una fermata toccata in una corsa, sull'ora in cui il treno ci passa. */
+private fun tabelloneDi(rfi: String, name: String, quando: LocalDateTime?) =
+    StationBoardRoute(rfi, name, quando?.toEpochSecond(ZoneOffset.UTC))
 
 /**
  * Cambio scheda con stato conservato: tornare su "Tratta" non deve azzerare

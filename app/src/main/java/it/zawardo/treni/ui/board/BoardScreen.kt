@@ -72,6 +72,13 @@ import it.zawardo.treni.ui.common.BinarioPillola
 import it.zawardo.treni.ui.theme.Cifre
 import androidx.compose.ui.unit.sp
 import it.zawardo.treni.ui.common.currentLocation
+import it.zawardo.treni.ui.common.GIORNO_BREVE
+import it.zawardo.treni.ui.common.GIORNO_INTERO
+import it.zawardo.treni.ui.common.ORA_DEL_GIORNO
+import it.zawardo.treni.domain.model.oggiInItalia
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import java.util.Locale
 import it.zawardo.treni.ui.common.delayLabel
 import it.zawardo.treni.ui.common.lateColor
 import it.zawardo.treni.ui.common.rememberLocationRequester
@@ -79,6 +86,7 @@ import it.zawardo.treni.ui.common.stateColor
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.ZoneOffset
 import kotlinx.coroutines.launch
 
 /**
@@ -101,14 +109,16 @@ fun BoardScreen(
     onOpenTrain: (TrainRoute) -> Unit,
     initialRfi: String? = null,
     initialName: String? = null,
+    /** Quando il treno passa dalla fermata toccata: vedi [BoardViewModel.preselect]. */
+    initialPassaggio: java.time.LocalDateTime? = null,
     onBack: (() -> Unit)? = null,
     vm: BoardViewModel = viewModel(),
 ) {
     // Arrivando da una fermata del dettaglio corsa il tabellone si apre gia'
-    // su quella stazione, senza farla ridigitare.
+    // su quella stazione, senza farla ridigitare, e sull'ora in cui il treno ci passa.
     if (initialRfi != null) {
-        LaunchedEffect(initialRfi) {
-            vm.preselect(Station(initialRfi, 0L, initialName ?: initialRfi))
+        LaunchedEffect(initialRfi, initialPassaggio) {
+            vm.preselect(Station(initialRfi, 0L, initialName ?: initialRfi), initialPassaggio)
         }
     }
     val state by vm.state.collectAsState()
@@ -162,6 +172,10 @@ fun BoardScreen(
         topBar = {
             TreniTopBar(
                 title = state.station?.name ?: initialName ?: "Tabellone stazione",
+                // Come nei risultati: un tabellone che non e' «adesso» lo dice in testa.
+                subtitle = state.dalle?.let {
+                    it.format(GIORNO_BREVE) + ", dalle " + it.format(ORA_DEL_GIORNO)
+                },
                 onBack = onBack,
                 actions = {
                     // Solo dove un tabellone esiste: una fermata senza codice RFI
@@ -293,6 +307,8 @@ fun BoardScreen(
                     ) { Text("Arrivi") }
                 }
 
+                state.dalle?.let { dalle -> NonAdesso(dalle, state.soloAdesso, onAdesso = vm::tornaAdesso) }
+
                 when {
                     state.loading -> Box(Modifier.fillMaxWidth().padding(32.dp), Alignment.Center) {
                         CircularProgressIndicator()
@@ -306,46 +322,68 @@ fun BoardScreen(
                     )
 
                     else -> LazyColumn(state = listState) {
-                        items(
-                            state.entries,
-                            key = { chiaveRiga(it) },
-                        ) { e ->
-                            // Solo per le righe che compaiono davvero: il controllo
-                            // di destinazione e binario costa una chiamata. Fra le
-                            // chiavi c'e' anche `generazione`, altrimenti dopo un
-                            // «aggiorna» le righe gia' viste non si ricorreggevano.
-                            LaunchedEffect(
-                                e.trainRef.number,
-                                e.trainRef.departureDateMillis,
-                                state.generazione,
-                            ) {
-                                vm.verifica(e)
+                        /*
+                         * Il giorno si scrive quando cambia: scorrendo oltre la
+                         * mezzanotte, o attraverso la notte, le righe di domani
+                         * dicevano solo l'ora, e 05:07 dopo 00:32 sembrava stanotte.
+                         * Il giorno di partenza non si scrive: e' oggi, o e' gia' in
+                         * testa ([BoardUiState.dalle]). E si va solo avanti: un treno
+                         * delle 23:58 in ritardo, messo fra le 00:05 e le 00:10,
+                         * non fa ricomparire ieri.
+                         */
+                        var giornoMostrato = state.dalle?.toLocalDate() ?: oggiInItalia()
+                        state.entries.forEach { e ->
+                            val giorno = state.giorni[chiaveRiga(e)]
+                            if (giorno != null && giorno.isAfter(giornoMostrato)) {
+                                giornoMostrato = giorno
+                                item(key = "giorno|$giorno", contentType = "giorno") { IntestazioneGiorno(giorno) }
                             }
-                            BoardRow(e, binarioInArrivo = chiaveRiga(e) in state.binariInArrivo) { entry ->
-                                onOpenTrain(
-                                    TrainRoute(
-                                        number = entry.trainRef.number,
-                                        dateEpochDay = entry.dateInRome().toEpochDay(),
-                                        boardingRfi = state.station?.rfiCode,
-                                        boardingName = state.station?.name,
-                                        // Dal tabellone la corsa e' quella e non
-                                        // un'altra con lo stesso numero.
-                                        originCode = entry.trainRef.originCode,
-                                        departureMillis = entry.trainRef.departureDateMillis,
-                                        /*
-                                         * E l'ora a cui passa di qui: senza, una
-                                         * corsa di **domani** — il tabellone
-                                         * scorrendo arriva oltre la mezzanotte —
-                                         * non si sapeva nemmeno cercare, perche'
-                                         * l'orario di un giorno futuro si chiede
-                                         * per tratta e serve l'ora di salita.
-                                         */
-                                        boardingEpochSec = entry.oraDiPassaggio()
-                                            ?.atZone(ROME_ZONE)?.toEpochSecond(),
-                                    ),
-                                )
+                            item(key = chiaveRiga(e), contentType = "riga") {
+                                // Solo per le righe che compaiono davvero: il controllo
+                                // di destinazione e binario costa una chiamata. Fra le
+                                // chiavi c'e' anche `generazione`, altrimenti dopo un
+                                // «aggiorna» le righe gia' viste non si ricorreggevano.
+                                LaunchedEffect(
+                                    e.trainRef.number,
+                                    e.trainRef.departureDateMillis,
+                                    state.generazione,
+                                ) {
+                                    vm.verifica(e)
+                                }
+                                BoardRow(e, binarioInArrivo = chiaveRiga(e) in state.binariInArrivo) { entry ->
+                                    onOpenTrain(
+                                        TrainRoute(
+                                            number = entry.trainRef.number,
+                                            dateEpochDay = entry.dateInRome().toEpochDay(),
+                                            boardingRfi = state.station?.rfiCode,
+                                            boardingName = state.station?.name,
+                                            // Dal tabellone la corsa e' quella e non
+                                            // un'altra con lo stesso numero.
+                                            originCode = entry.trainRef.originCode,
+                                            departureMillis = entry.trainRef.departureDateMillis,
+                                            /*
+                                             * E l'ora a cui passa di qui: senza, una
+                                             * corsa di **domani** — il tabellone
+                                             * scorrendo arriva oltre la mezzanotte —
+                                             * non si sapeva nemmeno cercare, perche'
+                                             * l'orario di un giorno futuro si chiede
+                                             * per tratta e serve l'ora di salita.
+                                             */
+                                            /*
+                                             * In secondi UTC come le altre rotte, perche'
+                                             * cosi' la rilegge `MainActivity`. Col fuso di
+                                             * Roma la salita risultava un'ora prima, due
+                                             * d'estate: abbastanza perche' il tabellone di
+                                             * quel giorno, chiesto per il binario, non
+                                             * avesse piu' la riga del treno.
+                                             */
+                                            boardingEpochSec = entry.oraDiPassaggio()
+                                                ?.toEpochSecond(ZoneOffset.UTC),
+                                        ),
+                                    )
+                                }
+                                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
                             }
-                            HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
                         }
                         item {
                             Box(
@@ -368,6 +406,64 @@ fun BoardScreen(
                 }
             }
         }
+    }
+}
+
+/**
+ * La riga che dice che il tabellone non mostra adesso, con la via per tornarci.
+ *
+ * Giorno e ora stanno gia' nella barra in alto; qui c'e' il pulsante e, se
+ * serve, chi manca: le reti il cui tabellone sa dire solo le prossime partenze
+ * qui non compaiono, e senza dirlo sembrerebbe che in quelle ore non passino.
+ */
+@Composable
+private fun NonAdesso(
+    dalle: java.time.LocalDateTime,
+    soloAdesso: List<String>,
+    onAdesso: () -> Unit,
+) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            if (soloAdesso.isEmpty()) {
+                "Treni dalle " + dalle.format(ORA_DEL_GIORNO) + " di " + dalle.format(GIORNO_BREVE) + "."
+            } else {
+                "Senza " + soloAdesso.joinToString(" e ") +
+                    (if (soloAdesso.size == 1) ": il suo tabellone dice" else ": i loro tabelloni dicono") +
+                    " solo le prossime partenze."
+            },
+            Modifier.weight(1f),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        TextButton(onClick = onAdesso) { Text("Torna ad adesso") }
+    }
+}
+
+/**
+ * Dove l'elenco entra in un giorno nuovo: «DOMENICA 6 DICEMBRE» e un filo.
+ *
+ * Nello stile delle intestazioni di colonna del dettaglio (maiuscoletto piccolo,
+ * spaziato) ma nel colore primario: non e' un'etichetta da leggere una volta,
+ * e' il punto in cui l'ora a sinistra cambia significato. Allineata all'orario
+ * delle righe, e annunciata come titolo a chi usa il lettore di schermo.
+ */
+@Composable
+private fun IntestazioneGiorno(giorno: LocalDate) {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 4.dp, top = 20.dp, bottom = 8.dp)
+            .semantics { heading() },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            giorno.format(GIORNO_INTERO).uppercase(Locale.ITALIAN),
+            style = MaterialTheme.typography.labelMedium.copy(letterSpacing = 0.8.sp),
+            fontWeight = FontWeight.SemiBold,
+            color = scheme.primary,
+        )
+        HorizontalDivider(Modifier.weight(1f).padding(start = 12.dp), color = scheme.outlineVariant)
     }
 }
 

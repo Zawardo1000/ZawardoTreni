@@ -25,3 +25,6 @@ val GIORNO_BREVE: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE d MMM", L
 
 /** «22 set», dove il giorno della settimana non serve. */
 val GIORNO_CORTO: DateTimeFormatter = DateTimeFormatter.ofPattern("d MMM", Locale.ITALIAN)
+
+/** «domenica 6 dicembre», dove c'e' spazio e il giorno deve saltare all'occhio. */
+val GIORNO_INTERO: DateTimeFormatter = DateTimeFormatter.ofPattern("EEEE d MMMM", Locale.ITALIAN)

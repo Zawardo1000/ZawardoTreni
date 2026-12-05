@@ -393,6 +393,17 @@ internal fun IntestazioneColonne(modifier: Modifier = Modifier) {
     }
 }
 
+/**
+ * Quando il treno e' in questa stazione, per aprirne il tabellone su quell'ora.
+ *
+ * L'arrivo prima della partenza: nella stazione di un cambio conta da quando
+ * ci sei, cioe' da quando ci arrivi. L'orario vero o proiettato prima di quello
+ * di tabella, perche' un treno a +20 ti lascia li' venti minuti dopo. Il giorno
+ * viene con l'orario: la fermata di una corsa di domani dice domani.
+ */
+internal fun Stop.quandoPassa(): LocalDateTime? =
+    effectiveArrival ?: scheduledArrival ?: effectiveDeparture ?: scheduledDeparture
+
 @Composable
 internal fun FermataRiga(
     stop: Stop,
@@ -415,7 +426,12 @@ internal fun FermataRiga(
     trenoInStazione: Boolean = false,
     /** Quando e' stato visto qui, per la riga sotto il nome. */
     rilevatoAlle: LocalDateTime? = null,
-    onOpenStation: (String, String) -> Unit = { _, _ -> },
+    /**
+     * Apre il tabellone di questa fermata: codice, nome, e quando il treno ci
+     * passa ([quandoPassa]), perche' il tabellone si apra su quell'ora e non su
+     * adesso. Vedi `BoardViewModel.preselect`.
+     */
+    onOpenStation: (String, String, LocalDateTime?) -> Unit = { _, _, _ -> },
 ) {
     // Senza codice RFI non esiste un tabellone da aprire: la riga resta inerte
     // invece di portare a una schermata vuota.
@@ -453,7 +469,7 @@ internal fun FermataRiga(
             .height(IntrinsicSize.Min)
             .clip(formaTratto(tratto))
             .background(fondo)
-            .then(if (code != null) Modifier.clickable { onOpenStation(code, stop.stationName) } else Modifier)
+            .then(if (code != null) Modifier.clickable { onOpenStation(code, stop.stationName, stop.quandoPassa()) } else Modifier)
             .padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

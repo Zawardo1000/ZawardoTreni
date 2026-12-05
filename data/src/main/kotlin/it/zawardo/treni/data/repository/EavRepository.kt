@@ -128,8 +128,25 @@ class EavRepository(
         stationCode: String,
         arrivals: Boolean = false,
         date: LocalDate = LocalDate.now(ROME),
-    ): List<BoardEntry> = withContext(Dispatchers.IO) {
-        val stazione = EavStations.byCodice(stationCode) ?: return@withContext emptyList()
+    ): List<BoardEntry> = tabellone(stationCode, arrivals, date).righe
+
+    /**
+     * Le stesse righe di [board], e da quale delle due fonti vengono.
+     *
+     * Chi le mette in fila ha bisogno di saperlo, perche' le due fonti dicono il
+     * giorno in modo diverso. Il monitor mostra le prossime corse, vicine ad
+     * adesso: una riga delle 00:10 vista alle 23:50 e' di domani, e il giorno si
+     * legge dall'ora. L'orario da' **tutta la giornata** di [date]: li' una riga
+     * delle 08:10 e' di quel giorno anche alle 22, e leggerla dall'ora la faceva
+     * diventare il treno di domani mattina — visto il 05/12/2026 sull'orario
+     * ARST di Nuoro, che e' fatto allo stesso modo. Vedi `BoardViewModel.fetch`.
+     */
+    suspend fun tabellone(
+        stationCode: String,
+        arrivals: Boolean = false,
+        date: LocalDate = LocalDate.now(ROME),
+    ): TabelloneEav = withContext(Dispatchers.IO) {
+        val stazione = EavStations.byCodice(stationCode) ?: return@withContext TabelloneEav(emptyList(), dallOrario = false)
         val oggi = date == LocalDate.now(ROME)
 
         /*
@@ -149,12 +166,18 @@ class EavRepository(
          */
         if (stazione.tabellone && oggi) {
             val righe = dalMonitor(stazione.id, arrivals, date)
-            if (righe.isNotEmpty()) return@withContext righe
+            if (righe.isNotEmpty()) return@withContext TabelloneEav(righe, dallOrario = false)
         }
 
         val daOrario = dallOrario(stazione.id, arrivals, date)
-        if (oggi) conRitardiDelPianificatore(daOrario, stazione.id, arrivals) else daOrario.map { it.voce }
+        TabelloneEav(
+            if (oggi) conRitardiDelPianificatore(daOrario, stazione.id, arrivals) else daOrario.map { it.voce },
+            dallOrario = true,
+        )
     }
+
+    /** Le righe di un tabellone EAV, e se vengono dall'orario del giorno chiesto: vedi [tabellone]. */
+    class TabelloneEav(val righe: List<BoardEntry>, val dallOrario: Boolean)
 
     /**
      * Il tabellone del monitor, e nient'altro: vuoto se non risponde.
