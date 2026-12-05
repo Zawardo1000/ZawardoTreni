@@ -50,6 +50,8 @@ object SuggerimentiStazioni {
         val ordinate = (fuoriRfi + nazionali).sortedByDescending { qualita(it) }
 
         val tenute = mutableListOf<Station>()
+        // Per ogni tenuta fuori-RFI, la gemella nazionale da cui ha preso l'indirizzo.
+        val gemelle = mutableMapOf<Int, Station>()
         for (s in ordinate) {
             val i = tenute.indexOfFirst {
                 stessoCodiceRfi(it, s) || (senzaCodice(it, s) && coincidono(it, s, sogliaMetri))
@@ -63,8 +65,13 @@ object SuggerimentiStazioni {
             // nazionale, la tenuta ne eredita l'indirizzo, cosi' resta cercabile
             // sul nazionale (il bus+Freccia da Sorrento). Vedi [Station.idNazionale].
             val tenuta = tenute[i]
-            if (tenuta.idNazionale == null && sintetica(tenuta) && !sintetica(s)) {
-                tenute[i] = tenuta.copy(idNazionale = s.locationId)
+            if (sintetica(tenuta) && !sintetica(s)) {
+                val scelta = gemelle[i]
+                val prima = scelta == null && tenuta.idNazionale == null
+                if (prima || (scelta != null && affinita(tenuta, s) > affinita(tenuta, scelta))) {
+                    tenute[i] = tenuta.copy(idNazionale = s.locationId)
+                    gemelle[i] = s
+                }
             }
             // Stesso codice RFI: il nome e' quello della rete nazionale.
             if (stessoCodiceRfi(tenuta, s) && sintetica(tenuta) && !sintetica(s)) {
@@ -75,6 +82,25 @@ object SuggerimentiStazioni {
         return tenute
             .distinctBy { it.locationId }
             .sortedWith(compareByDescending<Station> { it.trackable }.thenBy { it.name.lowercase() })
+    }
+
+    /**
+     * Quanto una gemella nazionale e' quella giusta per una stazione fuori-RFI:
+     * lo stesso codice RFI prima di tutto, poi lo stesso nome.
+     *
+     * Serve dove le gemelle sono due. Le Frecce mette alle **stesse coordinate**
+     * «Sorrento» (830013838) e «SORRENTO CIRCUMVESUVIANA» (830014581), identiche
+     * in tutto il resto, e solo la prima instrada qualcosa: il FrecciaLink per
+     * Napoli Afragola, che la seconda non trova nemmeno in stagione (misurato il
+     * 05/12/2026 sul 12/04/2027). Prima vinceva quella arrivata per prima, cioe'
+     * l'ordine della risposta, o della cache sul telefono, che mette avanti le
+     * stazioni gia' usate. Sondate quel giorno tutte le 253 stazioni fuori-RFI,
+     * Sorrento era l'unica con due gemelle.
+     */
+    private fun affinita(tenuta: Station, gemella: Station): Int = when {
+        stessoCodiceRfi(tenuta, gemella) -> 2
+        tenuta.name.trim().equals(gemella.name.trim(), ignoreCase = true) -> 1
+        else -> 0
     }
 
     /** Vero se l'id e' inventato per una rete fuori-RFI, non un id del nazionale: vedi [PRIMO_ID_FUORI_RFI]. */

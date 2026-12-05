@@ -71,4 +71,23 @@ class SuggerimentiCodiceRfiTest {
         assertEquals("EAV62", unita.rfiCode)
         assertEquals(830099999L, unita.idNazionale)
     }
+
+    /**
+     * Due gemelle nazionali alle stesse coordinate: vince quella col nome della
+     * stazione, in qualunque ordine arrivino. «SORRENTO CIRCUMVESUVIANA» non
+     * instrada niente nemmeno in stagione; «Sorrento» ha il FrecciaLink. Codici e
+     * coordinate come li dava Le Frecce il 05/12/2026. Vedi
+     * [SuggerimentiStazioni], `affinita`.
+     */
+    @Test
+    fun `fra due gemelle nazionali vince quella col nome della stazione`() {
+        val eav = Station("EAV62", 9_000_000_062L, "Sorrento", latitude = 40.625848, longitude = 14.379731)
+        val giusta = Station(null, 830013838, "Sorrento", latitude = 40.625544, longitude = 14.379272)
+        val circum = Station(null, 830014581, "Sorrento Circumvesuviana", latitude = 40.625544, longitude = 14.379272)
+        for (nazionali in listOf(listOf(giusta, circum), listOf(circum, giusta))) {
+            val unita = SuggerimentiStazioni.unisci(listOf(eav), nazionali).single()
+            assertEquals("EAV62", unita.rfiCode)
+            assertEquals("con ${nazionali.map { it.name }}", 830013838L, unita.idNazionale)
+        }
+    }
 }
