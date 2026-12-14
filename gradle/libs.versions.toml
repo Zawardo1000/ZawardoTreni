@@ -1,7 +1,7 @@
 [versions]
-agp = "9.3.2"
-kotlin = "2.2.10"   # imposta da AGP 9.3.2 (built-in Kotlin)
-ksp = "2.3.11"   # versionamento indipendente: compatibile con AGP 9 built-in Kotlin
+agp = "9.5.3"
+kotlin = "2.4.21"   # AGP 9.5.3 porta la 2.2.10 (built-in Kotlin): ha CVE-2026-53914, corretta dalla 2.4.20
+ksp = "2.3.15"   # versionamento indipendente: compatibile con AGP 9 built-in Kotlin
 composeBom = "2026.08.00"
 coreKtx = "1.19.0"
 activityCompose = "1.13.0"
