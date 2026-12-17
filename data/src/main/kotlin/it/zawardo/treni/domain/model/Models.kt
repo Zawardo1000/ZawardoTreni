@@ -518,8 +518,34 @@ data class Stop(
     /** Se true, i minuti mostrati sono una proiezione e non una misura. */
     val isEstimate: Boolean get() = status == StopStatus.FUTURE
 
-    /** L'orario da mostrare: reale se c'e', altrimenti proiettato. */
-    val effectiveArrival: LocalDateTime? get() = actualArrival ?: projectedArrival
+    /**
+     * L'arrivo dove la fonte ha visto solo la partenza: la partenza reale meno
+     * la sosta di tabella.
+     *
+     * Ci sono stazioni di cui nessuno pubblica l'arrivo, mai. Il 17/12/2026, su
+     * 27 corse della S5, Segrate, Vignate, Pozzuolo Martesana e Trecella avevano
+     * la partenza reale 102 volte su 102 e l'arrivo nessuna, e Trenord lo stesso;
+     * su 122 corse di tutta Italia era cosi' l'8% delle fermate fatte. Li'
+     * restava il vuoto accanto all'ora di tabella, e chi l'arrivo lo usa per
+     * contare — il cambio — ripiegava sulla tabella, come se il treno fosse
+     * stato puntuale.
+     *
+     * Resta una stima e si mostra come tale, perche' [actualArrival] e' ancora
+     * nullo. Misurata dove l'arrivo vero c'e', con soste fino a un minuto: entro
+     * un minuto nel 69% di 972 fermate, contro il 40% dell'orario di tabella, e
+     * quando sbaglia di solito e' in ritardo, perche' i treni si fermano piu' di
+     * quanto sia scritto. Dove manca, la sosta e' di un minuto quasi sempre
+     * (169 su 174).
+     */
+    private val arrivoDallaPartenza: LocalDateTime?
+        get() {
+            val partita = actualDeparture ?: return null
+            val sosta = Duration.between(scheduledArrival ?: return null, scheduledDeparture ?: return null)
+            return partita.minus(sosta).takeUnless { sosta.isNegative }
+        }
+
+    /** L'orario da mostrare: reale se c'e', altrimenti proiettato, o ricavato dalla partenza. */
+    val effectiveArrival: LocalDateTime? get() = actualArrival ?: projectedArrival ?: arrivoDallaPartenza
     val effectiveDeparture: LocalDateTime? get() = actualDeparture ?: projectedDeparture
 
     /** Il binario da mostrare: quello vero se c'e', altrimenti quello di tabella. */

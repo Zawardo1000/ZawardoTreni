@@ -1171,8 +1171,10 @@ class TrainFollowService : Service() {
                 discesa.actualArrival == null && corsa.status?.state != TrainState.ARRIVED ->
                 "Arrivo a ${corsa.nomeDiscesa} non rilevato"
             discesa != null -> {
-                val at = (discesa.actualArrival ?: discesa.effectiveArrival)?.format(ORA_DEL_GIORNO)
-                if (at != null) "Arrivato a ${corsa.nomeDiscesa} alle $at" else "Arrivato a ${corsa.nomeDiscesa}"
+                val at = discesa.effectiveArrival?.format(ORA_DEL_GIORNO)
+                // «Verso le» dove l'arrivo non l'ha rilevato nessuno e l'ora e' una stima.
+                val alle = if (discesa.actualArrival != null) "alle" else "verso le"
+                if (at != null) "Arrivato a ${corsa.nomeDiscesa} $alle $at" else "Arrivato a ${corsa.nomeDiscesa}"
             }
             salita != null -> {
                 val at = salita.actualDeparture?.format(ORA_DEL_GIORNO)

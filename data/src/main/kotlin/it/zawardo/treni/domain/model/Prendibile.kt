@@ -81,14 +81,14 @@ fun TrainStatus.giaPartitoDa(codice: String?, previsto: LocalDateTime): Boolean 
 }
 
 /**
- * Quando la corsa arrivera' davvero a [codice]: l'orario reale se c'e' gia',
- * altrimenti la tabella piu' il ritardo corrente.
+ * Quando la corsa arrivera' davvero a [codice]: l'orario reale se c'e' gia', o
+ * quello ricavato dalla partenza dove l'arrivo non lo rileva nessuno
+ * ([Stop.effectiveArrival]), altrimenti la tabella piu' il ritardo corrente.
  */
 fun TrainStatus.arrivoStimatoA(codice: String?, previsto: LocalDateTime): LocalDateTime? {
     val fermata = fermataA(codice, previsto.toLocalTime()) ?: return null
-    fermata.actualArrival?.let { return it }
-    val tabella = fermata.scheduledArrival ?: return null
-    return fermata.projectedArrival ?: tabella.plusMinutes(delayMinutes.toLong())
+    val tabella = fermata.scheduledArrival ?: return fermata.actualArrival
+    return fermata.effectiveArrival ?: tabella.plusMinutes(delayMinutes.toLong())
 }
 
 /**
